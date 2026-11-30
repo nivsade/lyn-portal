@@ -16,6 +16,7 @@ import streamlit as st
 from dateutil.relativedelta import relativedelta
 from supabase import Client, create_client
 from lyn_operations import operations_page
+from lyn_management import management_page
 from lyn_receipts import upload_receipts, receipt_history
 from lyn_unmatched import unmatched_page, ai_knowledge_context
 from lyn_knowledge import knowledge_page, faq_context
@@ -1028,14 +1029,17 @@ def main() -> None:
         else:
             pages = ["העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
         if profile["role"] == "admin":
-            pages.append("ניהול מערכת")
-        page = st.radio("תפריט", pages)
+            pages.extend(["בקרה ניהולית", "ניהול מערכת"])
+        if st.session_state.get("nav_target") in pages:
+            st.session_state["main_nav"]=st.session_state.pop("nav_target")
+        page = st.radio("תפריט", pages, key="main_nav")
         if st.button("יציאה"):
             st.session_state.clear()
             st.rerun()
 
     if page == "לקוחות" and profile["role"] in {"admin", "referent"}:
         operations_page(profile, admin_client(), assigned_employers(profile))
+    elif page == "בקרה ניהולית" and profile["role"] == "admin": management_page(profile, admin_client(), assigned_employers(profile))
     elif page == "עוזר AI": ai_assistant_page(profile)
     elif page == "קבצים חשובים": important_files_page(profile)
     elif page == "תיקון קבצים": xml_validator_page(profile)
