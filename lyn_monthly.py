@@ -41,6 +41,12 @@ def monthly_page(profile,db,employers):
         saved={r['employer_id']:r for r in fetch(db,'lyn_monthly_tracking',ids,period)}
     except Exception as ex:
         st.error('טעינת המעקב נכשלה.'); return
+    try:
+        from lyn_management import load_activity, activity_at
+        events=load_activity(db,ids)
+        ids=[k for k in ids if activity_at(events,k,period)=='פעיל']
+    except Exception:
+        st.warning('סינון סטטוס פעילות אינו זמין עד התקנת עדכון מסד הנתונים.')
     rows=[]
     for e in employers:
         k=e['id']
