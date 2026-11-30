@@ -20,7 +20,7 @@ from lyn_receipts import upload_receipts, receipt_history
 from lyn_unmatched import unmatched_page, ai_knowledge_context
 from lyn_knowledge import knowledge_page, faq_context
 
-st.set_page_config(page_title="LYN | העלאות מעסיקים", page_icon="logo.png" if Path("logo.png").exists() else "📁", layout="wide")
+st.set_page_config(page_title="פורטל לין", page_icon="logo.png" if Path("logo.png").exists() else "📁", layout="wide")
 
 MONTHS_HE = {
     1: "ינואר", 2: "פברואר", 3: "מרץ", 4: "אפריל", 5: "מאי", 6: "יוני",
@@ -110,7 +110,7 @@ def is_xml_file(filename: str, content: bytes) -> bool:
 
 
 def login_screen() -> None:
-    st.title("כניסה למערכת העלאות")
+    st.title("פורטל לין")
     st.caption("חשבות שכר ורפרנטיות רואות רק את המעסיקים ששויכו אליהן.")
     with st.form("login"):
         email = st.text_input("דוא״ל")
