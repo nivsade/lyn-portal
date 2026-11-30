@@ -48,14 +48,16 @@ def operations_page(profile, db, employers):
         monthly_history(db, eid)
         details = _records(db, 'lyn_employer_details', eid)
         old = details[0] if details else {}
-        with st.form('employer_details_form'):
+        with st.form('employer_details_form_' + str(eid)):
             office = st.text_input('משרד רו״ח', old.get('accounting_office') or '')
             payroll = st.text_input('מייל חשבת שכר', old.get('payroll_contact_email') or '')
             contact = st.text_input('מייל איש קשר', old.get('employer_contact_email') or '')
+            phone = st.text_input('טלפון מעסיק', old.get('employer_phone') or '')
+            contact_name = st.text_input('שם איש קשר', old.get('employer_contact_name') or '')
             owner = st.text_input('אחראית LYN', old.get('lyn_owner_name') or '')
             notes = st.text_area('הערות', old.get('notes') or '')
             if st.form_submit_button('שמירת פרטי מעסיק'):
-                payload = dict(employer_id=eid, employer_identifier=selected.get('employer_number'), accounting_office=office, payroll_contact_email=payroll, employer_contact_email=contact, lyn_owner_name=owner, notes=notes)
+                payload = dict(employer_id=eid, employer_identifier=selected.get('employer_number'), accounting_office=office, payroll_contact_email=payroll, employer_contact_email=contact, lyn_owner_name=owner, notes=notes, employer_phone=phone.strip() or None, employer_contact_name=contact_name.strip() or None)
                 try:
                     db.table('lyn_employer_details').upsert(payload, on_conflict='employer_id').execute()
                     st.success('פרטי המעסיק נשמרו.')
