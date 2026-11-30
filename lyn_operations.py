@@ -3,6 +3,7 @@ import streamlit as st
 import pandas as pd
 from lyn_receipts import receipt_history
 from lyn_monthly import monthly_page, monthly_history
+from lyn_management import activity_card
 from lyn_feedback import import_page, feedback_view
 
 INTERNAL = {'admin', 'referent'}
@@ -30,7 +31,11 @@ def operations_page(profile, db, employers):
     st.title('LYN | לקוחות')
     if not employers:
         st.info('אין מעסיקים משויכים.'); return
-    mode = st.radio("תצוגה", ["מעקב חודשי", "כרטיס לקוח", "היזונים מהמסלקה", "אי־שיוכים מהמסלקה"], horizontal=True)
+    target = st.session_state.pop("ops_target", None)
+    if target is not None:
+        st.session_state["ops_mode"]="כרטיס לקוח"
+        st.session_state["ops_employer"]=target
+    mode = st.radio("תצוגה", ["מעקב חודשי", "כרטיס לקוח", "היזונים מהמסלקה", "אי־שיוכים מהמסלקה"], horizontal=True, key="ops_mode")
     if mode in ("היזונים מהמסלקה", "אי־שיוכים מהמסלקה"):
         if mode == "היזונים מהמסלקה": import_page(profile, db, employers)
         feedback_view(profile, db, employers, only_issues=mode=="אי־שיוכים מהמסלקה")
@@ -45,6 +50,7 @@ def operations_page(profile, db, employers):
     st.caption(f"מזהה מעסיק: {selected.get('employer_number') or 'לא הוזן'}")
     tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(['כרטיס מעסיק','ייפויי כוח','אי־שיוכים','משימות','קבצים','אסמכתאות'])
     with tab1:
+        activity_card(profile, db, eid)
         monthly_history(db, eid)
         details = _records(db, 'lyn_employer_details', eid)
         old = details[0] if details else {}
