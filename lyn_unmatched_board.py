@@ -19,11 +19,36 @@ from urllib.parse import quote
 import pandas as pd
 import streamlit as st
 
-from lyn_feedback import CASE, ERROR, FILE, FUND, ID, STATUS, digest, issue, load, pages
+import io
+import re
+
+from openpyxl import load_workbook
+
+from lyn_feedback import CASE, ERROR, FILE, FUND, ID, STATUS, digest, load, norm, pages
+from lyn_names import display_name
 from lyn_unmatched import ROUTES
 
-STATES = ['פתוח', 'נשלחה פנייה לחברה', 'נשלח מייל לחשבת', 'ממתין לתשובה', 'בטיפול', 'טופל']
-CLOSED = {'טופל', 'טופל ידנית'}
+OPEN, IN_PROGRESS, DONE = 'פתוח', 'בטיפול', 'בוצע'
+STATES = [OPEN, IN_PROGRESS, DONE]
+COLORS = {OPEN: '', IN_PROGRESS: '#ffd8a8', DONE: '#c3e6cb'}
+CHIPS = {OPEN: '⚪ פתוח', IN_PROGRESS: '🟠 בטיפול', DONE: '🟢 בוצע'}
+# Older statuses saved before the three-colour scheme.
+LEGACY = {'טופל': DONE, 'טופל ידנית': DONE}
+
+
+def norm_status(value: str | None) -> str:
+    value = (value or '').strip()
+    if value in STATES:
+        return value
+    if value in LEGACY:
+        return LEGACY[value]
+    return IN_PROGRESS if value else OPEN
+
+
+def absorbed(status: str | None) -> bool:
+    """True when the clearing house reports the movement as absorbed (נקלטה)."""
+    s = (status or '').strip()
+    return 'נקלט' in s and 'לא' not in s
 UNASSIGNED = 'לא משויך'
 ERROR_43 = 'שדה 43'
 
@@ -70,7 +95,7 @@ def build_cases(rows: list[dict]) -> list[dict]:
     """Group open movement errors into cases, one per employer/fund/error/file."""
     groups = defaultdict(list)
     for r in rows:
-        if r['kind'] != 'movement' or not issue(r):
+        if r['kind'] != 'movement' or absorbed(r['payload'].get(STATUS)):
             continue
         p = r['payload']
         key = 'g2:' + digest([r['employer_id'], p.get(FUND) or p.get('שם קופה'), p.get(ERROR) or p.get(STATUS), p.get(FILE)])
@@ -114,9 +139,9 @@ def _load_rules(db) -> list[dict] | None:
 
 
 def _staff(db) -> dict[str, str]:
-    rows = (db.table('profiles').select('id,full_name,role').in_('role', ['admin', 'referent'])
+    rows = (db.table('profiles').select('id,full_name,email,role').in_('role', ['admin', 'referent'])
             .eq('active', True).order('full_name').execute().data or [])
-    return {r['id']: r['full_name'] for r in rows}
+    return {r['id']: display_name(r.get('full_name'), r.get('email')) for r in rows}
 
 
 def _referents_by_employer(db, employer_ids: list[str], staff: dict[str, str]) -> dict[str, list[str]]:
@@ -210,6 +235,138 @@ def _draft(case: dict, email: str) -> None:
         st.link_button('פתיחת הטיוטה בתוכנת המייל', f'mailto:{quote(email)}?subject={quote(subject)}&body={quote(body)}')
 
 
+def _fill_status(cell) -> str:
+    """Team sheet colours: green = done, yellow/orange (any other colour) = in progress, none = open."""
+    try:
+        fill = cell.fill
+        if not fill or fill.fill_type in (None, 'none'):
+            return OPEN
+        rgb = fill.start_color.rgb if fill.start_color is not None else None
+    except Exception:
+        return OPEN
+    if not isinstance(rgb, str) or len(rgb) < 6:
+        return OPEN
+    r, g, b = (int(rgb[-6:][i:i + 2], 16) for i in (0, 2, 4))
+    if r > 245 and g > 245 and b > 245:
+        return OPEN
+    if g > r + 15 and g > b + 15:
+        return DONE
+    return IN_PROGRESS
+
+
+def read_team_sheet(raw: bytes) -> list[dict]:
+    wb = load_workbook(io.BytesIO(raw), data_only=True)
+    out = []
+    try:
+        for ws in wb.worksheets:
+            header_row, cols = None, {}
+            for row in ws.iter_rows(min_row=1, max_row=10):
+                names = [str(c.value or '').strip() for c in row]
+                if 'שם מעסיק' in names:
+                    header_row, cols = row[0].row, {n: i for i, n in enumerate(names) if n}
+                    break
+            if not header_row:
+                continue
+            col_hp = next((i for n, i in cols.items() if n.startswith('ח.פ')), None)
+            col_file = next((i for n, i in cols.items() if 'שם הקובץ' in n), None)
+            if col_hp is None or col_file is None:
+                continue
+            col_notes, col_owner = cols.get('הערות טיפול'), cols.get('אחראית')
+            col_emp = next((i for n, i in cols.items() if 'עובד' in n and 'ז' in n), None)
+            for row in ws.iter_rows(min_row=header_row + 1):
+                hp = norm(row[col_hp].value)
+                files = [f.strip() for f in str(row[col_file].value or '').split('|') if f.strip()]
+                if not hp or not files:
+                    continue
+                emp_text = str(row[col_emp].value or '') if col_emp is not None else ''
+                out.append({
+                    'line': row[0].row,
+                    'employer': str(row[cols['שם מעסיק']].value or ''),
+                    'employer_number': hp,
+                    'files': files,
+                    'ids': {norm(x) for x in re.findall(r'\d{5,9}', emp_text)},
+                    'status': _fill_status(row[0]),
+                    'notes': str(row[col_notes].value or '').strip() if col_notes is not None else '',
+                    'owner': str(row[col_owner].value or '').strip() if col_owner is not None else '',
+                })
+    finally:
+        wb.close()
+    return out
+
+
+def match_team_sheet(sheet_rows: list[dict], cases: list[dict]) -> tuple[dict, list[dict]]:
+    """Map case -> merged sheet info. A case split over several sheet rows keeps the least advanced status."""
+    by_file = defaultdict(list)
+    for c in cases:
+        by_file[(norm(c['employer_number']), c['file'])].append(c)
+    order = {OPEN: 0, IN_PROGRESS: 1, DONE: 2}
+    matched, missing = {}, []
+    for r in sheet_rows:
+        found = []
+        for f in r['files']:
+            candidates = by_file.get((r['employer_number'], f), [])
+            narrowed = [c for c in candidates if r['ids'] & {norm(i) for _, i in c['employees']}]
+            found += narrowed or candidates
+        if not found:
+            missing.append(r)
+            continue
+        for c in found:
+            k = (c['employer_id'], c['case_key'])
+            m = matched.setdefault(k, {'case': c, 'status': r['status'], 'notes': [], 'owner': r['owner']})
+            if order[r['status']] < order[m['status']]:
+                m['status'] = r['status']
+            if r['notes'] and r['notes'] not in m['notes']:
+                m['notes'].append(r['notes'])
+            m['owner'] = m['owner'] or r['owner']
+    return matched, missing
+
+
+def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str], me: str) -> None:
+    with st.expander('📥 ייבוא סטטוסים מטבלת הצוות (מנהל)'):
+        st.caption('מורידים את הטבלה מ-Google Sheets כקובץ Excel (קובץ > הורדה > Microsoft Excel) ומעלים כאן. '
+                   'שורה ירוקה תסומן "בוצע", צהובה/כתומה "בטיפול", ללא צבע "פתוח". '
+                   'ההערות והאחראית מהטבלה יועתקו. ההתאמה לפי ח.פ ושם הקובץ מהמסלקה.')
+        f = st.file_uploader('טבלת אי־שיוכים (XLSX)', type=['xlsx'], key='team_sheet_upload')
+        if not f:
+            return
+        try:
+            sheet_rows = read_team_sheet(f.getvalue())
+        except Exception as ex:
+            st.error(f'לא ניתן לקרוא את הקובץ: {ex}')
+            return
+        matched, missing = match_team_sheet(sheet_rows, cases)
+        id_by_name = {name: pid for pid, name in staff.items()}
+        counts = defaultdict(int)
+        for m in matched.values():
+            counts[m['status']] += 1
+        st.write(f'שורות בטבלה: {len(sheet_rows)} · מקרים שהותאמו: {len(matched)} '
+                 f'({CHIPS[DONE]} {counts[DONE]}, {CHIPS[IN_PROGRESS]} {counts[IN_PROGRESS]}, {CHIPS[OPEN]} {counts[OPEN]})')
+        if missing:
+            st.warning(f'{len(missing)} שורות לא נמצאו בדוחות ההיזונים שנקלטו. ייתכן שכבר נקלטו או שהדוח שלהן לא נטען לפורטל.')
+            st.dataframe(pd.DataFrame([{'שורה': r['line'], 'מעסיק': r['employer'], 'ח.פ': r['employer_number'],
+                                        'קובץ': ' | '.join(r['files']), 'אחראית': r['owner']} for r in missing]),
+                         hide_index=True, use_container_width=True)
+        if matched and st.button('אישור ייבוא הסטטוסים', type='primary', key='team_sheet_confirm'):
+            payload = []
+            for (eid, key), m in matched.items():
+                old = meta.get((eid, key), {})
+                owner = id_by_name.get(m['owner'])
+                payload.append({
+                    'employer_id': eid, 'case_key': key, 'status': m['status'],
+                    'notes': '\n'.join(m['notes']) or old.get('notes') or '',
+                    'assignee_id': owner or old.get('assignee_id'),
+                    'contact_email': old.get('contact_email'),
+                    'updated_by': me, 'updated_at': _now(),
+                })
+            try:
+                for i in range(0, len(payload), 200):
+                    db.table('lyn_feedback_cases').upsert(payload[i:i + 200], on_conflict='employer_id,case_key').execute()
+                st.success(f'עודכנו {len(payload)} מקרים.')
+                st.rerun()
+            except Exception as ex:
+                st.error(f'הייבוא נכשל: {ex}')
+
+
 def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
     if profile.get('role') not in ('admin', 'referent') or not profile.get('active'):
         st.error('אין הרשאה.')
@@ -235,6 +392,8 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         _rules_admin(db, rules, staff)
 
     cases = build_cases(rows)
+    if is_admin and cases:
+        _team_sheet_import(db, cases, meta, staff, me)
     if not cases:
         st.success('אין אי־שיוכים פתוחים בדוחות שנקלטו.')
         return
@@ -251,7 +410,7 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
             owner_names = ', '.join(staff[o] for o in owners) or UNASSIGNED
         email = m.get('contact_email') or _route_email(c['company'], c['fund'])
         c.update(owners=owners, owner_names=owner_names, why=why, email=email, meta=m,
-                 status=m.get('status') or 'פתוח', notes=m.get('notes') or '',
+                 status=norm_status(m.get('status')), notes=m.get('notes') or '',
                  agent=d.get('insurance_agent') or '')
         # Referents see cases they are responsible for and all cases of their employers.
         if is_admin or me in owners or c['employer_id'] in my_employer_ids:
@@ -270,7 +429,7 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
     kinds = sorted({c['error'] for c in table})
     kind = f3.selectbox('סוג שגיאה', ['הכל'] + kinds, format_func=lambda k: k if len(k) < 45 else k[:45] + '…')
     search = f4.text_input('חיפוש מעסיק / עובד / ת״ז').strip().casefold()
-    show_closed = st.checkbox('הצג גם מקרים שטופלו', value=False)
+    show_closed = st.checkbox('הצג גם מה שבוצע (ירוק)', value=False)
 
     view = []
     for c in table:
@@ -282,7 +441,7 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
             continue
         if kind != 'הכל' and c['error'] != kind:
             continue
-        if not show_closed and c['status'] in CLOSED:
+        if not show_closed and c['status'] == DONE:
             continue
         hay = ' '.join([c['employer_name'], c['employer_number'], c['fund']] + [f'{n} {i}' for n, i in c['employees']]).casefold()
         if search and search not in hay:
@@ -290,24 +449,24 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         view.append(c)
 
     # ---- summary per responsible ----
-    open_cases = [c for c in table if c['status'] not in CLOSED]
     if is_admin:
         st.markdown('#### תמונת מצב לפי אחראית')
-        summary = defaultdict(lambda: {'מקרים פתוחים': 0, 'מעסיקים': set(), 'עובדים': set()})
-        for c in open_cases:
+        summary = defaultdict(lambda: {OPEN: 0, IN_PROGRESS: 0, DONE: 0, 'מעסיקים': set()})
+        for c in table:
             s = summary[c['owner_names']]
-            s['מקרים פתוחים'] += 1
-            s['מעסיקים'].add(c['employer_id'])
-            s['עובדים'].update((c['employer_id'], i) for _, i in c['employees'])
-        st.dataframe(pd.DataFrame([{'אחראית': k, 'מקרים פתוחים': v['מקרים פתוחים'], 'מעסיקים': len(v['מעסיקים']), 'עובדים': len(v['עובדים'])}
-                                   for k, v in sorted(summary.items(), key=lambda kv: -kv[1]['מקרים פתוחים'])]),
+            s[c['status']] += 1
+            if c['status'] != DONE:
+                s['מעסיקים'].add(c['employer_id'])
+        st.dataframe(pd.DataFrame([{'אחראית': k, CHIPS[OPEN]: v[OPEN], CHIPS[IN_PROGRESS]: v[IN_PROGRESS], CHIPS[DONE]: v[DONE],
+                                    'מעסיקים פתוחים': len(v['מעסיקים'])}
+                                   for k, v in sorted(summary.items(), key=lambda kv: -(kv[1][OPEN] + kv[1][IN_PROGRESS]))]),
                      hide_index=True, use_container_width=True)
     else:
-        mine = [c for c in open_cases if me in c['owners']]
+        mine = [c for c in table if me in c['owners']]
         a, b, c3 = st.columns(3)
-        a.metric('מקרים פתוחים שלי', len(mine))
-        b.metric('מעסיקים', len({c['employer_id'] for c in mine}))
-        c3.metric('עובדים', len({(c['employer_id'], i) for c in mine for _, i in c['employees']}))
+        a.metric(CHIPS[OPEN], sum(c['status'] == OPEN for c in mine))
+        b.metric(CHIPS[IN_PROGRESS], sum(c['status'] == IN_PROGRESS for c in mine))
+        c3.metric(CHIPS[DONE], sum(c['status'] == DONE for c in mine))
 
     st.markdown(f'#### רשימת מקרים ({len(view)})')
     if not view:
@@ -319,6 +478,7 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
     assign_options = [''] + list(id_by_name)
     df = pd.DataFrame([{
         'key': f'{c["employer_id"]}|{c["case_key"]}',
+        'סטטוס טיפול': c['status'],
         'אחראית': c['owner_names'],
         'שם מעסיק': c['employer_name'],
         'ח.פ / מזהה': c['employer_number'],
@@ -331,20 +491,30 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         'שם קובץ': c['file'],
         'סוכן ביטוח': c['agent'],
         'דוא״ל לפנייה': c['email'],
-        'סטטוס טיפול': c['status'] if c['status'] in STATES else ('טופל' if c['status'] in CLOSED else 'פתוח'),
         'הערות טיפול': c['notes'],
         'העברה לאחראית': staff.get(c['meta'].get('assignee_id') or '', ''),
         'עודכן': (c['meta'].get('updated_at') or '')[:10],
     } for c in view]).set_index('key')
 
+    st.caption('צבע השורה לפי סטטוס הטיפול: ' + ' · '.join(CHIPS.values()) +
+               '. לשינוי הצבע בחרי סטטוס אחר בעמודה "סטטוס טיפול" ולחצי שמירה.')
+
+    def paint(row):
+        color = COLORS.get(row['סטטוס טיפול'], '')
+        return [f'background-color: {color}' if color else ''] * len(row)
+
+    try:
+        shown = df.style.apply(paint, axis=1)
+    except Exception:  # pandas styling needs jinja2; the table still works without colours
+        shown = df
     edited = st.data_editor(
-        df,
+        shown,
         hide_index=True,
         use_container_width=True,
         key='unmatched_editor',
         disabled=[col for col in df.columns if col not in ('סטטוס טיפול', 'הערות טיפול', 'דוא״ל לפנייה', 'העברה לאחראית')],
         column_config={
-            'סטטוס טיפול': st.column_config.SelectboxColumn(options=STATES, required=True),
+            'סטטוס טיפול': st.column_config.SelectboxColumn(options=STATES, required=True, width='small'),
             'הערות טיפול': st.column_config.TextColumn(width='large'),
             'העברה לאחראית': st.column_config.SelectboxColumn(
                 options=assign_options, help='השאירי ריק כדי שהאחריות תיקבע לפי הכללים ולפי רפרנטית המעסיק.',
@@ -392,13 +562,21 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
     with st.expander('שורות המקור מהדוח'):
         st.dataframe(pd.DataFrame([r['payload'] for r in c['rows']]), hide_index=True, use_container_width=True)
     _draft(c, c['email'])
-    if st.button('סימון: נשלחה פנייה לחברה', key='unmatched_mark_sent'):
+    def set_status(status: str) -> None:
         try:
             db.table('lyn_feedback_cases').upsert({
-                'employer_id': c['employer_id'], 'case_key': c['case_key'], 'status': 'נשלחה פנייה לחברה',
+                'employer_id': c['employer_id'], 'case_key': c['case_key'], 'status': status,
                 'notes': c['notes'], 'assignee_id': c['meta'].get('assignee_id'), 'contact_email': c['meta'].get('contact_email'),
                 'updated_by': me, 'updated_at': _now(),
             }, on_conflict='employer_id,case_key').execute()
             st.rerun()
         except Exception as ex:
             st.error(f'השמירה נכשלה: {ex}')
+
+    b1, b2, b3 = st.columns(3)
+    if b1.button('🟠 סימון בטיפול', key='unmatched_mark_progress', disabled=c['status'] == IN_PROGRESS):
+        set_status(IN_PROGRESS)
+    if b2.button('🟢 סימון בוצע', key='unmatched_mark_done', disabled=c['status'] == DONE):
+        set_status(DONE)
+    if b3.button('⚪ החזרה לפתוח', key='unmatched_mark_open', disabled=c['status'] == OPEN):
+        set_status(OPEN)

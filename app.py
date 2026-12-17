@@ -21,6 +21,7 @@ from lyn_receipts import upload_receipts, receipt_history
 from lyn_unmatched import unmatched_page, ai_knowledge_context
 from lyn_knowledge import knowledge_page, faq_context
 from lyn_unmatched_board import unmatched_board
+from lyn_names import display_name
 
 st.set_page_config(page_title="פורטל לין", page_icon="logo.png" if Path("logo.png").exists() else "📁", layout="wide")
 
@@ -1023,7 +1024,7 @@ def main() -> None:
             st.image("logo.png", width=170)
         else:
             st.subheader("LYN")
-        st.write(profile["full_name"])
+        st.write(display_name(profile.get("full_name"), profile.get("email")))
         st.caption(f"{ROLES_HE[profile['role']]} · {profile.get('office_name') or ''}")
         if profile["role"] in {"admin", "referent"}:
             pages = ["לקוחות", "אי־שיוכים", "עוזר AI", "קבצים חשובים", "תיקון קבצים", "העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
