@@ -5,6 +5,7 @@ from lyn_receipts import receipt_history
 from lyn_monthly import monthly_page, monthly_history
 from lyn_management import activity_card
 from lyn_feedback import import_page, feedback_view
+from lyn_unmatched_board import unmatched_board
 
 INTERNAL = {'admin', 'referent'}
 
@@ -37,8 +38,11 @@ def operations_page(profile, db, employers):
         st.session_state["ops_employer"]=target
     mode = st.radio("תצוגה", ["מעקב חודשי", "כרטיס לקוח", "היזונים מהמסלקה", "אי־שיוכים מהמסלקה"], horizontal=True, key="ops_mode")
     if mode in ("היזונים מהמסלקה", "אי־שיוכים מהמסלקה"):
-        if mode == "היזונים מהמסלקה": import_page(profile, db, employers)
-        feedback_view(profile, db, employers, only_issues=mode=="אי־שיוכים מהמסלקה")
+        if mode == "אי־שיוכים מהמסלקה":
+            unmatched_board(profile, db, employers)
+            return
+        import_page(profile, db, employers)
+        feedback_view(profile, db, employers)
         return
     if mode == "מעקב חודשי":
         monthly_page(profile, db, employers)
@@ -61,9 +65,11 @@ def operations_page(profile, db, employers):
             phone = st.text_input('טלפון מעסיק', old.get('employer_phone') or '')
             contact_name = st.text_input('שם איש קשר', old.get('employer_contact_name') or '')
             owner = st.text_input('אחראית LYN', old.get('lyn_owner_name') or '')
+            agent = st.text_input('סוכן ביטוח', old.get('insurance_agent') or '')
             notes = st.text_area('הערות', old.get('notes') or '')
             if st.form_submit_button('שמירת פרטי מעסיק'):
                 payload = dict(employer_id=eid, employer_identifier=selected.get('employer_number'), accounting_office=office, payroll_contact_email=payroll, employer_contact_email=contact, lyn_owner_name=owner, notes=notes, employer_phone=phone.strip() or None, employer_contact_name=contact_name.strip() or None)
+                if agent.strip() or old.get('insurance_agent'): payload['insurance_agent'] = agent.strip() or None
                 try:
                     db.table('lyn_employer_details').upsert(payload, on_conflict='employer_id').execute()
                     st.success('פרטי המעסיק נשמרו.')
