@@ -20,6 +20,7 @@ from lyn_management import management_page
 from lyn_receipts import upload_receipts, receipt_history
 from lyn_unmatched import unmatched_page, ai_knowledge_context
 from lyn_knowledge import knowledge_page, faq_context
+from lyn_unmatched_board import unmatched_board
 
 st.set_page_config(page_title="פורטל לין", page_icon="logo.png" if Path("logo.png").exists() else "📁", layout="wide")
 
@@ -1025,7 +1026,7 @@ def main() -> None:
         st.write(profile["full_name"])
         st.caption(f"{ROLES_HE[profile['role']]} · {profile.get('office_name') or ''}")
         if profile["role"] in {"admin", "referent"}:
-            pages = ["לקוחות", "עוזר AI", "קבצים חשובים", "תיקון קבצים", "העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
+            pages = ["לקוחות", "אי־שיוכים", "עוזר AI", "קבצים חשובים", "תיקון קבצים", "העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
         else:
             pages = ["העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
         if profile["role"] == "admin":
@@ -1039,6 +1040,8 @@ def main() -> None:
 
     if page == "לקוחות" and profile["role"] in {"admin", "referent"}:
         operations_page(profile, admin_client(), assigned_employers(profile))
+    elif page == "אי־שיוכים" and profile["role"] in {"admin", "referent"}:
+        unmatched_board(profile, admin_client(), assigned_employers(profile))
     elif page == "בקרה ניהולית" and profile["role"] == "admin": management_page(profile, admin_client(), assigned_employers(profile))
     elif page == "עוזר AI": ai_assistant_page(profile)
     elif page == "קבצים חשובים": important_files_page(profile)
