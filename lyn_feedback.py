@@ -56,24 +56,45 @@ def import_page(profile,db,employers):
     f=st.file_uploader('דוח מענים XLSX',type=['xlsx'],key='feedback_upload')
     if not f:return
     try:
-        raw=f.getvalue(); rows=parse(raw); mapping=defaultdict(set)
-        for e in employers:mapping[norm(e.get('employer_number'))].add(e['id'])
+        raw=f.getvalue(); rows=parse(raw)
+        # Map employer numbers over every employer, active or not, so no row is dropped for that reason.
+        all_employers=pages(db.table('employers').select('id,name,employer_number,active'),'id')
+        mapping=defaultdict(set)
+        for e in all_employers:mapping[norm(e.get('employer_number'))].add(e['id'])
         for d in pages(db.table('lyn_employer_details').select('employer_id,employer_identifier'),'employer_id'):
-            if d['employer_id'] in {e['id'] for e in employers}:mapping[norm(d.get('employer_identifier'))].add(d['employer_id'])
-        matched=[]; missing=defaultdict(int)
+            if d.get('employer_identifier'):mapping[norm(d.get('employer_identifier'))].add(d['employer_id'])
+        missing=defaultdict(int); ambiguous=defaultdict(int); names={}
         for r in rows:
-            ids=mapping[r['payload'][ID]]
-            if len(ids)==1:matched.append(dict(r,employer_id=next(iter(ids))))
-            else:missing[(r['payload'][ID],r['payload'].get('שם מעסיק'))]+=1
-        st.write(f'שורות מותאמות: {len(matched)} / {len(rows)}')
-        if missing:st.dataframe([{'מזהה':k[0],'מעסיק':k[1],'שורות':v} for k,v in missing.items()]);st.warning('שורות ללא התאמה חד משמעית לא ייקלטו.')
-        if matched and st.button('אישור קליטת שורות מותאמות'):
+            k=r['payload'][ID]; names.setdefault(k,r['payload'].get('שם מעסיק') or '')
+            n=len(mapping.get(k,()))
+            if n==0:missing[k]+=1
+            elif n>1:ambiguous[k]+=1
+        a,b,c=st.columns(3)
+        a.metric('שורות בדוח',len(rows));b.metric('מעסיקים שלא קיימים בפורטל',len(missing));c.metric('מספר מעסיק כפול',len(ambiguous))
+        create=False
+        if missing:
+            st.warning(f'{sum(missing.values())} שורות שייכות ל-{len(missing)} מעסיקים שלא קיימים בפורטל.')
+            st.dataframe([{'מזהה':k,'מעסיק':names[k],'שורות':v} for k,v in missing.items()],hide_index=True)
+            create=st.checkbox('ליצור את המעסיקים החסרים ולקלוט גם את השורות שלהם',value=True,key='feedback_create_missing')
+        if ambiguous:
+            st.warning('מספר המעסיק מופיע אצל יותר ממעסיק אחד בפורטל. השורות האלה לא ייקלטו עד שמתקנים את הכפילות בניהול מערכת.')
+            st.dataframe([{'מזהה':k,'מעסיק':names[k],'שורות':v} for k,v in ambiguous.items()],hide_index=True)
+        if st.button('אישור קליטת הדוח',type='primary'):
             bid=hashlib.sha256(raw).hexdigest(); existing=db.table('lyn_feedback_batches').select('complete').eq('id',bid).execute().data
             if existing and existing[0]['complete']:st.info('הדוח כבר נקלט');return
+            if create and missing:
+                new=[dict(name=names[k] or k,employer_number=k,active=True) for k in missing]
+                for i in range(0,len(new),200):db.table('employers').insert(new[i:i+200]).execute()
+                for e in pages(db.table('employers').select('id,employer_number').in_('employer_number',list(missing)),'id'):
+                    mapping[norm(e['employer_number'])].add(e['id'])
+            matched=[]
+            for r in rows:
+                ids=mapping.get(r['payload'][ID],set())
+                if len(ids)==1:matched.append(dict(r,employer_id=next(iter(ids)),row_key=f"{bid[:12]}:{r['row_key']}"))
             db.table('lyn_feedback_batches').upsert(dict(id=bid,filename=f.name,uploaded_by=profile['id'],complete=False)).execute()
             for i in range(0,len(matched),200):db.table('lyn_feedback_rows').upsert([dict(r,batch_id=bid) for r in matched[i:i+200]]).execute()
-            db.table('lyn_feedback_batches').update({'complete':True}).eq('id',bid).execute();st.success('הדוח נקלט')
-    except Exception:st.error('קליטה נכשלה. בדוק התקנת SQL ומבנה הדוח; דוח חלקי אינו מוצג.')
+            db.table('lyn_feedback_batches').update({'complete':True}).eq('id',bid).execute();st.success(f'הדוח נקלט: {len(matched)} מתוך {len(rows)} שורות.')
+    except Exception as ex:st.error(f'קליטה נכשלה. בדוק התקנת SQL ומבנה הדוח; דוח חלקי אינו מוצג. ({ex})')
 
 def feedback_view(profile,db,employers,key='feedback',only_issues=False):
     if profile.get('role') not in ('admin','referent') or not profile.get('active'):return
