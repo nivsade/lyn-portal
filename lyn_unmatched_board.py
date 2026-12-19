@@ -367,6 +367,46 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
                 st.error(f'הייבוא נכשל: {ex}')
 
 
+def _count_check(db, rows: list[dict], cases: list[dict], view: list[dict]) -> None:
+    """Shows where report rows turn into the cases on screen, so a low count can be explained."""
+    with st.expander(f'🔎 בדיקת ספירה: איך הגענו ל-{len(view)} מקרים'):
+        try:
+            batches = pages(db.table('lyn_feedback_batches').select('id,filename,created_at,complete'), 'id')
+        except Exception:
+            batches = []
+        movements = [r for r in rows if r['kind'] == 'movement']
+        open_rows = [r for r in movements if not absorbed(r['payload'].get(STATUS))]
+        by_status = defaultdict(int)
+        for r in movements:
+            by_status[(r['payload'].get(STATUS) or 'ללא סטטוס').strip()] += 1
+        counts = defaultdict(int)
+        for c in cases:
+            counts[c['status']] += 1
+        months = sorted({r['salary_month'] for r in open_rows if r['salary_month']})
+        st.markdown(
+            f"""
+1. דוחות היזונים שנקלטו לפורטל: **{sum(1 for b in batches if b.get('complete'))}**
+2. תנועות בדוחות (העדכנית לכל תנועה): **{len(movements)}**
+3. מתוכן לא נקלטו במסלקה: **{len(open_rows)}** תנועות של **{len({(r['employer_id'], r['payload'].get('מספר מזהה עובד')) for r in open_rows})}** עובדים אצל **{len({r['employer_id'] for r in open_rows})}** מעסיקים
+4. אחרי איחוד לפי מעסיק + קופה + שגיאה + קובץ: **{len(cases)}** מקרים
+5. לפי סטטוס: {CHIPS[OPEN]} {counts[OPEN]} · {CHIPS[IN_PROGRESS]} {counts[IN_PROGRESS]} · {CHIPS[DONE]} {counts[DONE]}
+6. מוצגים אחרי הסינון (ובלי מה שבוצע, אם לא סימנת להציג): **{len(view)}**
+""")
+        if months:
+            st.caption('חודשי משכורת של תנועות שלא נקלטו: ' + ', '.join(_month_label(m) for m in months))
+        st.markdown('**התפלגות סטטוס התנועה בדוחות**')
+        st.dataframe(pd.DataFrame([{'סטטוס תנועה': k, 'תנועות': v, 'נחשב לא נקלט': '✔' if not absorbed(k) else ''}
+                                   for k, v in sorted(by_status.items(), key=lambda kv: -kv[1])]), hide_index=True, use_container_width=True)
+        if batches:
+            st.markdown('**הדוחות שנקלטו**')
+            st.dataframe(pd.DataFrame([{'קובץ': b.get('filename'), 'נקלט בתאריך': (b.get('created_at') or '')[:10],
+                                        'הושלם': '✔' if b.get('complete') else '✘ (קליטה לא הושלמה)'}
+                                       for b in sorted(batches, key=lambda b: b.get('created_at') or '', reverse=True)]),
+                         hide_index=True, use_container_width=True)
+        st.caption('אם חסרים מקרים: ודאו שכל דוחות המענים הרלוונטיים נקלטו (לקוחות ← היזונים מהמסלקה). '
+                   'דוח של חודש אחד מכיל רק את התנועות של אותו דוח, וטבלת הצוות מצטברת מכמה חודשים.')
+
+
 def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
     if profile.get('role') not in ('admin', 'referent') or not profile.get('active'):
         st.error('אין הרשאה.')
@@ -378,7 +418,8 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
 
     try:
         staff = _staff(db)
-        all_employers = db.table('employers').select('id,name,employer_number').eq('active', True).execute().data or []
+        # Every employer, active or not: an unabsorbed contribution still needs handling.
+        all_employers = pages(db.table('employers').select('id,name,employer_number,active'), 'id')
         all_ids = [e['id'] for e in all_employers]
         rows = load(db, all_ids)
         meta = _load_cases_meta(db, all_ids)
@@ -447,6 +488,9 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         if search and search not in hay:
             continue
         view.append(c)
+
+    if is_admin:
+        _count_check(db, rows, cases, view)
 
     # ---- summary per responsible ----
     if is_admin:
