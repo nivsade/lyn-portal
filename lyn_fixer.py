@@ -196,4 +196,8 @@ def fixer_page(profile: dict, db, months_he: dict) -> None:
 
     st.session_state['_lyn_portal_save'] = save
     _activate(path)
-    runpy.run_path(str(Path(path) / 'app.py'), run_name='lyn_validator_app')
+    try:
+        runpy.run_path(str(Path(path) / 'app.py'), run_name='lyn_validator_app')
+    except ModuleNotFoundError as ex:
+        st.error(f'חסרה ספרייה למערכת התיקון ({ex.name}). יש להוסיף אותה ל-requirements.txt של הפורטל ולעשות Reboot app.')
+        st.link_button('פתיחת מערכת התיקון בקישור החיצוני', 'https://lyn-xml-validator.streamlit.app/')
