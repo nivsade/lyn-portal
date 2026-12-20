@@ -2,8 +2,7 @@
 
 Runs the same code as the public app (github.com/nivsade/lyn-xml-validator),
 downloaded from its main branch, so a change there shows up in both places.
-Inside the portal, downloading the fixed file also saves the original and the
-fixed file under the employer and salary month, and marks "טעינת קובץ" in the
+Inside the portal, downloading the fixed file also saves the fixed file under the employer and salary month, and marks "טעינת קובץ" in the
 monthly tracking. The public app keeps working without a login and saves nothing.
 """
 from __future__ import annotations
@@ -104,7 +103,7 @@ def _mark_file_loaded(db, employer_id: str, month: str, profile: dict) -> None:
 
 
 def save_fixed_files(db, profile: dict, info: dict) -> dict:
-    """Save original + fixed file for the employer and month found in the file. Returns a result for display."""
+    """Save the fixed file for the employer and month found in the file. Returns a result for display."""
     employer, problem = _find_employer(db, info.get('employer_ids') or [])
     if not employer:
         return {'ok': False, 'message': f'הקובץ ירד למחשב אבל לא נשמר בפורטל: {problem}'}
@@ -124,10 +123,8 @@ def save_fixed_files(db, profile: dict, info: dict) -> dict:
         result['message'] = f'הקובץ המתוקן כבר שמור בפורטל עבור {employer["name"]}.'
         return result
     batch = uuid.uuid4().hex[:8]
+    # Only the fixed file is kept; the original is not saved.
     files = [(KIND_FIXED, info['fixed_name'], fixed, digest)]
-    if info.get('source_bytes') is not None:
-        original = _as_bytes(info['source_bytes'])
-        files.append((KIND_ORIGINAL, info.get('source_name') or 'original.dat', original, hashlib.sha256(original).hexdigest()))
     saved_paths, saved_rows = [], []
     try:
         for kind, name, content, content_hash in files:
@@ -160,7 +157,7 @@ def save_fixed_files(db, profile: dict, info: dict) -> dict:
         result['tracking'] = True
     except Exception:
         result['tracking'] = False
-    result['message'] = f'נשמר בפורטל: {employer["name"]}, חודש שכר {month[5:7]}/{month[:4]} (מקורי + מתוקן).'
+    result['message'] = f'נשמר בפורטל: {employer["name"]}, חודש שכר {month[5:7]}/{month[:4]} (הקובץ המתוקן).'
     return result
 
 
