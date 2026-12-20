@@ -1,0 +1,199 @@
+"""File fixing inside the portal.
+
+Runs the same code as the public app (github.com/nivsade/lyn-xml-validator),
+downloaded from its main branch, so a change there shows up in both places.
+Inside the portal, downloading the fixed file also saves the original and the
+fixed file under the employer and salary month, and marks "טעינת קובץ" in the
+monthly tracking. The public app keeps working without a login and saves nothing.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import runpy
+import sys
+import tempfile
+import urllib.request
+import uuid
+import zipfile
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import streamlit as st
+
+from lyn_feedback import norm, pages
+
+VALIDATOR_ZIP = 'https://codeload.github.com/nivsade/lyn-xml-validator/zip/refs/heads/main'
+VALIDATOR_MODULES = ('account_lookup', 'excel_service', 'merge_service', 'negative_service', 'xml_service', 'portal_hook')
+BUCKET = 'xml-files'
+KIND_ORIGINAL, KIND_FIXED = 'מקורי', 'מתוקן'
+SAVED_KEY = '_lyn_fixer_saved'
+
+
+@st.cache_resource(show_spinner='טוען את מערכת תיקון הקבצים...', ttl=6 * 3600)
+def _validator_dir() -> str:
+    """Download the validator's main branch once and refresh it every few hours."""
+    with urllib.request.urlopen(VALIDATOR_ZIP, timeout=60) as response:
+        data = response.read()
+    target = Path(tempfile.mkdtemp(prefix='lyn_validator_'))
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        zf.extractall(target)
+    root = next(p for p in target.iterdir() if p.is_dir())
+    if not (root / 'app.py').exists() or not (root / 'portal_hook.py').exists():
+        raise RuntimeError('גרסת מערכת התיקון אינה תומכת בשמירה בפורטל.')
+    return str(root)
+
+
+def _activate(path: str) -> None:
+    """Put this validator version first on the import path, dropping modules of an older one."""
+    if sys.path and sys.path[0] == path:
+        return
+    sys.path[:] = [p for p in sys.path if 'lyn_validator_' not in p]
+    sys.path.insert(0, path)
+    for name in VALIDATOR_MODULES:
+        sys.modules.pop(name, None)
+
+
+def _month(value: str) -> str | None:
+    value = (value or '').strip()
+    if len(value) >= 7 and value[4] == '-':
+        try:
+            return date(int(value[:4]), int(value[5:7]), 1).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _find_employer(db, numbers: list[str]) -> tuple[dict | None, str]:
+    wanted = {norm(n) for n in numbers if n}
+    if not wanted:
+        return None, 'לא זוהה מספר מעסיק בקובץ.'
+    found = {}
+    for e in pages(db.table('employers').select('id,name,employer_number,active'), 'id'):
+        if norm(e.get('employer_number')) in wanted:
+            found[e['id']] = e
+    if not found:
+        for d in pages(db.table('lyn_employer_details').select('employer_id,employer_identifier'), 'employer_id'):
+            if norm(d.get('employer_identifier')) in wanted:
+                rows = db.table('employers').select('id,name,employer_number,active').eq('id', d['employer_id']).execute().data
+                for e in rows or []:
+                    found[e['id']] = e
+    if len(found) == 1:
+        return next(iter(found.values())), ''
+    if not found:
+        return None, f'מעסיק {", ".join(sorted(wanted))} לא קיים בפורטל.'
+    return None, f'מספר המעסיק {", ".join(sorted(wanted))} מופיע אצל יותר ממעסיק אחד בפורטל.'
+
+
+def _as_bytes(value) -> bytes:
+    return value if isinstance(value, (bytes, bytearray)) else str(value).encode('utf-8')
+
+
+def _mark_file_loaded(db, employer_id: str, month: str, profile: dict) -> None:
+    rows = (db.table('lyn_monthly_tracking').select('employer_id,file_loaded_on')
+            .eq('employer_id', employer_id).eq('salary_month', month).execute().data or [])
+    now = datetime.now(timezone.utc).isoformat()
+    today = date.today().isoformat()
+    if rows:
+        if not rows[0].get('file_loaded_on'):
+            (db.table('lyn_monthly_tracking').update({'file_loaded_on': today, 'updated_by': profile['id'], 'updated_at': now})
+             .eq('employer_id', employer_id).eq('salary_month', month).execute())
+    else:
+        db.table('lyn_monthly_tracking').insert({'employer_id': employer_id, 'salary_month': month, 'file_loaded_on': today,
+                                                 'status': 'טרם דווח', 'updated_by': profile['id'], 'updated_at': now}).execute()
+
+
+def save_fixed_files(db, profile: dict, info: dict) -> dict:
+    """Save original + fixed file for the employer and month found in the file. Returns a result for display."""
+    employer, problem = _find_employer(db, info.get('employer_ids') or [])
+    if not employer:
+        return {'ok': False, 'message': f'הקובץ ירד למחשב אבל לא נשמר בפורטל: {problem}'}
+    months = sorted({m for m in (_month(v) for v in info.get('salary_months') or []) if m})
+    if not months:
+        return {'ok': False, 'message': 'הקובץ ירד למחשב אבל לא נשמר בפורטל: לא זוהה חודש שכר בקובץ.'}
+    month = months[-1]
+    fixed = _as_bytes(info['fixed_bytes'])
+    digest = hashlib.sha256(fixed).hexdigest()
+    try:
+        existing = (db.table('uploads').select('id').eq('employer_id', employer['id'])
+                    .eq('content_hash', digest).limit(1).execute().data)
+    except Exception:
+        return {'ok': False, 'message': 'הקובץ ירד למחשב אבל לא נשמר בפורטל: יש להריץ קודם את migrations/2026-12-xml-fixer.sql ב-Supabase.'}
+    result = {'ok': True, 'employer': employer, 'month': month, 'months': months}
+    if existing:
+        result['message'] = f'הקובץ המתוקן כבר שמור בפורטל עבור {employer["name"]}.'
+        return result
+    batch = uuid.uuid4().hex[:8]
+    files = [(KIND_FIXED, info['fixed_name'], fixed, digest)]
+    if info.get('source_bytes') is not None:
+        original = _as_bytes(info['source_bytes'])
+        files.append((KIND_ORIGINAL, info.get('source_name') or 'original.dat', original, hashlib.sha256(original).hexdigest()))
+    saved_paths, saved_rows = [], []
+    try:
+        for kind, name, content, content_hash in files:
+            safe = ''.join(c for c in Path(name).name if c.isalnum() or c in '._-') or 'file.dat'
+            path = f'{employer["id"]}/{month[:4]}/{month[5:7]}/{batch}_{"fixed" if kind == KIND_FIXED else "original"}_{safe}'
+            db.storage.from_(BUCKET).upload(path, content, {'content-type': 'application/xml', 'upsert': 'false'})
+            saved_paths.append(path)
+            row_id = str(uuid.uuid4())
+            db.table('uploads').insert({
+                'id': row_id,
+                'employer_id': employer['id'], 'report_month': month, 'file_name': Path(name).name,
+                'storage_path': path, 'uploaded_by': profile['id'], 'file_size': len(content),
+                'file_kind': kind, 'content_hash': content_hash, 'salary_months': ', '.join(m[5:7] + '/' + m[:4] for m in months),
+                'notes': 'נשמר מתיקון קבצים' + (' (איחוד קבצים)' if info.get('merged') else ''),
+            }).execute()
+            saved_rows.append(row_id)
+    except Exception as ex:
+        try:
+            for row_id in saved_rows:
+                db.table('uploads').delete().eq('id', row_id).execute()
+            if saved_paths:
+                db.storage.from_(BUCKET).remove(saved_paths)
+        except Exception:
+            pass
+        text = str(ex)
+        hint = ' יש להריץ את migrations/2026-12-xml-fixer.sql ב-Supabase.' if 'content_hash' in text or 'file_kind' in text or 'duplicate key' in text else ''
+        return {'ok': False, 'message': f'הקובץ ירד למחשב אבל השמירה בפורטל נכשלה: {text}.{hint}'}
+    try:
+        _mark_file_loaded(db, employer['id'], month, profile)
+        result['tracking'] = True
+    except Exception:
+        result['tracking'] = False
+    result['message'] = f'נשמר בפורטל: {employer["name"]}, חודש שכר {month[5:7]}/{month[:4]} (מקורי + מתוקן).'
+    return result
+
+
+def _saved_panel(db, profile: dict, months_he: dict) -> None:
+    result = st.session_state.get(SAVED_KEY)
+    if not result:
+        return
+    if not result['ok']:
+        st.warning(result['message'])
+        return
+    st.success(result['message'] + (' השלב "טעינת קובץ" סומן במעקב החודשי.' if result.get('tracking') else ''))
+    employer, month = result['employer'], result['month']
+    with st.expander(f'📎 העלאת אסמכתאות העברה עבור {employer["name"]}', expanded=False):
+        from lyn_receipts import upload_receipts
+        upload_receipts(profile, db, [employer], date.fromisoformat(month), months_he)
+
+
+def fixer_page(profile: dict, db, months_he: dict) -> None:
+    if profile.get('role') not in ('admin', 'referent') or not profile.get('active'):
+        st.error('אין הרשאה.')
+        return
+    st.caption('הקישור החיצוני למערכת התיקון ממשיך לעבוד בלי סיסמה, אבל שם הקבצים לא נשמרים: lyn-xml-validator.streamlit.app')
+    _saved_panel(db, profile, months_he)
+    try:
+        path = _validator_dir()
+    except Exception as ex:
+        st.error(f'לא ניתן לטעון את מערכת התיקון כרגע: {ex}')
+        st.link_button('פתיחת מערכת התיקון בקישור החיצוני', 'https://lyn-xml-validator.streamlit.app/')
+        return
+
+    def save(info: dict) -> None:
+        st.session_state[SAVED_KEY] = save_fixed_files(db, profile, info)
+
+    st.session_state['_lyn_portal_save'] = save
+    _activate(path)
+    runpy.run_path(str(Path(path) / 'app.py'), run_name='lyn_validator_app')

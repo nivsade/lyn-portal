@@ -287,9 +287,10 @@ def history_page(profile: dict) -> None:
     df["מעסיק"] = df["employer_id"].map(names)
     df["חודש דיווח"] = pd.to_datetime(df["report_month"]).dt.strftime("%m/%Y")
     df["הועלה בתאריך"] = pd.to_datetime(df["uploaded_at"], utc=True).dt.tz_convert("Asia/Jerusalem").dt.strftime("%d/%m/%Y %H:%M")
+    df["סוג"] = df["file_kind"] if "file_kind" in df else "העלאה"
     df = df.rename(columns={"file_name": "שם קובץ", "notes": "הערה"})
-    st.dataframe(df[["מעסיק", "חודש דיווח", "שם קובץ", "הועלה בתאריך", "הערה"]], use_container_width=True, hide_index=True)
-    selected = st.selectbox("בחירת קובץ", rows, format_func=lambda r: f"{names[r['employer_id']]} | {r['report_month'][5:7]}/{r['report_month'][:4]} | {r['file_name']}")
+    st.dataframe(df[["מעסיק", "חודש דיווח", "סוג", "שם קובץ", "הועלה בתאריך", "הערה"]], use_container_width=True, hide_index=True)
+    selected = st.selectbox("בחירת קובץ", rows, format_func=lambda r: f"{names[r['employer_id']]} | {r['report_month'][5:7]}/{r['report_month'][:4]} | {r.get('file_kind') or 'העלאה'} | {r['file_name']}")
     if selected:
         try:
             content = db.storage.from_("xml-files").download(selected["storage_path"])
@@ -1003,9 +1004,8 @@ def xml_validator_page(profile: dict) -> None:
     if profile.get("role") not in {"admin", "referent"}:
         st.error("אין הרשאה.")
         return
-    st.title("תיקון קבצים")
-    st.write("מערכת תיקון קובצי XML הקיימת של LYN נפתחת בלשונית נפרדת.")
-    st.link_button("פתיחת מערכת תיקון הקבצים", XML_VALIDATOR_URL, use_container_width=True)
+    from lyn_fixer import fixer_page
+    fixer_page(profile, admin_client(), MONTHS_HE)
 
 
 def main() -> None:
