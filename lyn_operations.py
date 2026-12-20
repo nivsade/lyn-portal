@@ -27,6 +27,27 @@ def _show(rows, columns):
     else:
         st.info('אין עדיין נתונים להצגה.')
 
+def _employer_files(db, eid):
+    files = sorted(_records(db, 'uploads', eid), key=lambda r: (r.get('report_month') or '', r.get('uploaded_at') or ''), reverse=True)
+    if not files:
+        st.info('עדיין לא נשמרו קבצים למעסיק. קבצים נשמרים מ"תיקון קבצים" או מ"העלאת קובץ".')
+        return
+    def when(v):
+        try: return pd.Timestamp(v).tz_convert('Asia/Jerusalem').strftime('%d/%m/%Y %H:%M')
+        except Exception: return v or ''
+    def month(v): return f'{v[5:7]}/{v[:4]}' if v else ''
+    st.dataframe(pd.DataFrame([{'חודש שכר': month(r.get('report_month')), 'סוג': r.get('file_kind') or 'העלאה',
+                                'שם קובץ': r.get('file_name'), 'נשמר בתאריך': when(r.get('uploaded_at')), 'הערה': r.get('notes') or ''}
+                               for r in files]), hide_index=True, use_container_width=True)
+    chosen = st.selectbox('בחירת קובץ להורדה', files, key=f'card_file_{eid}',
+                          format_func=lambda r: f"{month(r.get('report_month'))} | {r.get('file_kind') or 'העלאה'} | {r.get('file_name')}")
+    try:
+        content = db.storage.from_('xml-files').download(chosen['storage_path'])
+        st.download_button('⬇️ הורדת הקובץ', content, file_name=chosen['file_name'], mime='application/xml',
+                           key=f"card_dl_{chosen['id']}", type='primary')
+    except Exception as ex:
+        st.error(f'לא ניתן להוריד את הקובץ: {ex}')
+
 def operations_page(profile, db, employers):
     _guard(profile)
     st.title('LYN | לקוחות')
@@ -114,8 +135,7 @@ def operations_page(profile, db, employers):
                     st.rerun()
                 except Exception as ex: st.error(str(ex))
     with tab5:
-        _show(_records(db, 'uploads', eid), ['file_name','report_month','uploaded_at','notes'])
-        st.caption('העלאה והורדה מתבצעות במסכים הקיימים בפורטל.')
+        _employer_files(db, eid)
 
     with tab6:
         receipt_history(db, [selected], "client_receipts")
