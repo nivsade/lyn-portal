@@ -803,7 +803,7 @@ def admin_page(profile: dict) -> None:
         return
     st.title("ניהול מערכת")
     db = admin_client()
-    tab1, tab2, tab3, tab4 = st.tabs(["מעסיקים", "משתמשים", "שיוכים", "ייבוא מאקסל"])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(["מעסיקים", "משתמשים", "שיוכים", "ייבוא מאקסל", "השוואה לרשימת מעסיקים"])
 
     with tab1:
         with st.form("new_employer", clear_on_submit=True):
@@ -856,6 +856,10 @@ def admin_page(profile: dict) -> None:
 
     with tab4:
         excel_import_tab()
+
+    with tab5:
+        from lyn_employer_list import compare_page
+        compare_page(db, profile.get("id"))
 
 
 # ---------- LYN internal tools (admin / referent only) ----------
