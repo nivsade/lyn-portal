@@ -19,8 +19,10 @@ from urllib.parse import quote
 import pandas as pd
 import streamlit as st
 
+import hashlib
 import io
 import re
+from datetime import date
 
 from openpyxl import load_workbook
 
@@ -269,17 +271,20 @@ def read_team_sheet(raw: bytes) -> list[dict]:
                 continue
             col_hp = next((i for n, i in cols.items() if n.startswith('ח.פ')), None)
             col_file = next((i for n, i in cols.items() if 'שם הקובץ' in n), None)
-            if col_hp is None or col_file is None:
+            if col_hp is None:
                 continue
             col_notes, col_owner = cols.get('הערות טיפול'), cols.get('אחראית')
             col_emp = next((i for n, i in cols.items() if 'עובד' in n and 'ז' in n), None)
             for row in ws.iter_rows(min_row=header_row + 1):
                 hp = norm(row[col_hp].value)
-                files = [f.strip() for f in str(row[col_file].value or '').split('|') if f.strip()]
-                if not hp or not files:
+                files = [f.strip() for f in str(row[col_file].value or '').split('|') if f.strip()] if col_file is not None else []
+                if not hp:
                     continue
                 emp_text = str(row[col_emp].value or '') if col_emp is not None else ''
+                raw_values = {n: row[i].value for n, i in cols.items() if i < len(row)}
                 out.append({
+                    'raw': raw_values,
+                    'emp_text': emp_text,
                     'line': row[0].row,
                     'employer': str(row[cols['שם מעסיק']].value or ''),
                     'employer_number': hp,
@@ -303,9 +308,15 @@ def match_team_sheet(sheet_rows: list[dict], cases: list[dict]) -> tuple[dict, l
     matched, missing = {}, []
     for r in sheet_rows:
         found = []
-        for f in r['files']:
+        for f in r['files'] or ['']:
             candidates = by_file.get((r['employer_number'], f), [])
             narrowed = [c for c in candidates if r['ids'] & {norm(i) for _, i in c['employees']}]
+            if not f:
+                # Rows without a file name only match cases from the same table row type: same employees and error.
+                error = _sheet_text(r.get('raw', {}).get('סוג שגיאה'))
+                narrowed = [c for c in narrowed if not error or c['error'] == error]
+                found += narrowed
+                continue
             found += narrowed or candidates
         if not found:
             missing.append(r)
@@ -321,50 +332,193 @@ def match_team_sheet(sheet_rows: list[dict], cases: list[dict]) -> tuple[dict, l
     return matched, missing
 
 
+TEAM_SOURCE = 'team_sheet'
+
+
+def _sheet_month(value) -> str | None:
+    if value is None or value == '':
+        return None
+    if hasattr(value, 'year') and hasattr(value, 'month'):
+        return date(value.year, value.month, 1).isoformat()
+    m = re.search(r'(0?[1-9]|1[0-2])\s*/\s*(20\d{2})', str(value))
+    if m:
+        return date(int(m.group(2)), int(m.group(1)), 1).isoformat()
+    return None
+
+
+def _sheet_text(value) -> str:
+    if value is None:
+        return ''
+    if hasattr(value, 'strftime'):
+        return value.strftime('%m/%Y')
+    return str(value).strip()
+
+
+def _sheet_people(text: str) -> list[tuple[str, str, str]]:
+    """'שם פרטי שם משפחה — ת"ז' per line -> (first, last, id)."""
+    people = []
+    for line in str(text or '').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name, _, ident = line.rpartition('—') if '—' in line else (line, '', '')
+        name = name.strip() or line
+        first, _, last = name.partition(' ')
+        people.append((first, last, ident.strip()))
+    return people or [('', '', '')]
+
+
+def team_rows_to_feedback(sheet_row: dict, employer_id: str, batch_id: str) -> list[dict]:
+    """Turn a team-sheet row that is not in any loaded report into report-like rows, one per employee."""
+    raw = sheet_row['raw']
+    get = lambda *names: next((raw.get(n) for n in names if raw.get(n) not in (None, '')), None)
+    month = _sheet_month(get('חודש משכורת')) or _sheet_month(get('חודש דיווח'))
+    out = []
+    for first, last, ident in _sheet_people(sheet_row['emp_text']):
+        payload = {
+            ID: sheet_row['employer_number'],
+            'שם מעסיק': sheet_row['employer'],
+            'שם חברה מנהלת': _sheet_text(get('שם קופה')),
+            'שם קופה': _sheet_text(get('שם קופה')),
+            'סוג קופה': _sheet_text(get('סוג קופה')),
+            STATUS: _sheet_text(get('סטטוס תנועה נוכחי')) or 'מטבלת הצוות',
+            ERROR: _sheet_text(get('סוג שגיאה')),
+            'פירוט שגיאה': _sheet_text(get('פירוט שגיאה / שדה חסר', 'פירוט שגיאה')),
+            'מספר מזהה עובד': norm(ident) if ident.isdigit() else ident,
+            'שם פרטי': first, 'שם משפחה': last,
+            FILE: ' | '.join(sheet_row['files']),
+            'חודש דיווח': _sheet_text(get('חודש דיווח')),
+            'חודש משכורת': _sheet_text(get('חודש משכורת')),
+            'סוכן ביטוח': _sheet_text(get('סוכן ביטוח')),
+            '_source': TEAM_SOURCE,
+            '_line': sheet_row['line'],
+        }
+        key = digest([sheet_row['employer_number'], payload[FILE], payload['מספר מזהה עובד'], payload[ERROR], payload['שם קופה'],
+                      payload['חודש דיווח'], payload['חודש משכורת']])[:24]
+        out.append({'batch_id': batch_id, 'employer_id': employer_id, 'kind': 'movement',
+                    'row_key': f'team:{key}', 'salary_month': month, 'payload': payload})
+    return out
+
+
+def drop_replaced_team_rows(rows: list[dict]) -> list[dict]:
+    """A team-sheet row disappears once a clearing-house report has the same movement (absorbed or not)."""
+    real = set()
+    for r in rows:
+        p = r['payload']
+        if p.get('_source') != TEAM_SOURCE:
+            real.add((r['employer_id'], p.get(FILE), norm(p.get('מספר מזהה עובד'))))
+    kept = []
+    for r in rows:
+        p = r['payload']
+        if p.get('_source') == TEAM_SOURCE:
+            files = [f.strip() for f in str(p.get(FILE) or '').split('|') if f.strip()]
+            if any((r['employer_id'], f, norm(p.get('מספר מזהה עובד'))) in real for f in files):
+                continue
+        kept.append(r)
+    return kept
+
+
+def _employer_map(db) -> dict[str, set]:
+    mapping = defaultdict(set)
+    for e in pages(db.table('employers').select('id,employer_number'), 'id'):
+        mapping[norm(e.get('employer_number'))].add(e['id'])
+    for d in pages(db.table('lyn_employer_details').select('employer_id,employer_identifier'), 'employer_id'):
+        if d.get('employer_identifier'):
+            mapping[norm(d['employer_identifier'])].add(d['employer_id'])
+    return mapping
+
+
 def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str], me: str) -> None:
-    with st.expander('📥 ייבוא סטטוסים מטבלת הצוות (מנהל)'):
+    with st.expander('🔄 סנכרון טבלת אי־השיוכים של הצוות (מנהל)'):
         st.caption('מורידים את הטבלה מ-Google Sheets כקובץ Excel (קובץ > הורדה > Microsoft Excel) ומעלים כאן. '
-                   'שורה ירוקה תסומן "בוצע", צהובה/כתומה "בטיפול", ללא צבע "פתוח". '
-                   'ההערות והאחראית מהטבלה יועתקו. ההתאמה לפי ח.פ ושם הקובץ מהמסלקה.')
+                   'ירוק = טופל (לא נכנס, ומקרה קיים מסומן "בוצע"). צהוב/כתום/אדום = בטיפול, עם ההערה מהטבלה. ללא צבע = פתוח. '
+                   'שורות שכבר קיימות בדוחות המסלקה מתעדכנות; שורות שאינן בדוחות נוספות כמקרים חדשים. '
+                   'אפשר לסנכרן שוב בכל פעם שהטבלה מתעדכנת.')
         f = st.file_uploader('טבלת אי־שיוכים (XLSX)', type=['xlsx'], key='team_sheet_upload')
         if not f:
             return
+        raw_file = f.getvalue()
         try:
-            sheet_rows = read_team_sheet(f.getvalue())
+            sheet_rows = read_team_sheet(raw_file)
         except Exception as ex:
             st.error(f'לא ניתן לקרוא את הקובץ: {ex}')
             return
         matched, missing = match_team_sheet(sheet_rows, cases)
-        id_by_name = {name: pid for pid, name in staff.items()}
+        new_rows = [r for r in missing if r['status'] != DONE]
+        green_skipped = len(missing) - len(new_rows)
+        mapping = _employer_map(db)
+        no_employer = {r['employer_number']: r['employer'] for r in new_rows if not mapping.get(r['employer_number'])}
+        ambiguous = {r['employer_number']: r['employer'] for r in new_rows if len(mapping.get(r['employer_number'], ())) > 1}
         counts = defaultdict(int)
         for m in matched.values():
             counts[m['status']] += 1
-        st.write(f'שורות בטבלה: {len(sheet_rows)} · מקרים שהותאמו: {len(matched)} '
-                 f'({CHIPS[DONE]} {counts[DONE]}, {CHIPS[IN_PROGRESS]} {counts[IN_PROGRESS]}, {CHIPS[OPEN]} {counts[OPEN]})')
-        if missing:
-            st.warning(f'{len(missing)} שורות לא נמצאו בדוחות ההיזונים שנקלטו. ייתכן שכבר נקלטו או שהדוח שלהן לא נטען לפורטל.')
-            st.dataframe(pd.DataFrame([{'שורה': r['line'], 'מעסיק': r['employer'], 'ח.פ': r['employer_number'],
-                                        'קובץ': ' | '.join(r['files']), 'אחראית': r['owner']} for r in missing]),
-                         hide_index=True, use_container_width=True)
-        if matched and st.button('אישור ייבוא הסטטוסים', type='primary', key='team_sheet_confirm'):
-            payload = []
+        new_counts = defaultdict(int)
+        for r in new_rows:
+            new_counts[r['status']] += 1
+        st.markdown(
+            f"- שורות בטבלה: **{len(sheet_rows)}**\n"
+            f"- קיימות בפורטל ויתעדכנו: **{len(matched)}** מקרים ({CHIPS[DONE]} {counts[DONE]} · {CHIPS[IN_PROGRESS]} {counts[IN_PROGRESS]} · {CHIPS[OPEN]} {counts[OPEN]})\n"
+            f"- חדשות שייכנסו: **{len(new_rows)}** שורות ({CHIPS[IN_PROGRESS]} {new_counts[IN_PROGRESS]} · {CHIPS[OPEN]} {new_counts[OPEN]})\n"
+            f"- ירוקות שלא קיימות בפורטל ולא ייכנסו: **{green_skipped}**")
+        if no_employer:
+            st.info(f'{len(no_employer)} מעסיקים מהטבלה לא קיימים בפורטל וייווצרו: ' + ', '.join(sorted(no_employer.values())))
+        if ambiguous:
+            st.warning('מספר מעסיק שמופיע אצל יותר ממעסיק אחד בפורטל; השורות שלו לא ייכנסו עד תיקון הכפילות: ' + ', '.join(sorted(ambiguous.values())))
+        if not (matched or new_rows) or not st.button('אישור סנכרון', type='primary', key='team_sheet_confirm'):
+            return
+        id_by_name = {name: pid for pid, name in staff.items()}
+        order = {OPEN: 0, IN_PROGRESS: 1, DONE: 2}
+        try:
+            # 1. employers that do not exist yet
+            if no_employer:
+                db.table('employers').insert([dict(name=n or k, employer_number=k, active=True) for k, n in no_employer.items()]).execute()
+                mapping = _employer_map(db)
+            # 2. team rows that are in no report -> report-like rows in their own batch
+            batch_id = 'team-' + hashlib.sha256(raw_file).hexdigest()
+            synthetic, by_line = [], {}
+            for r in new_rows:
+                ids = mapping.get(r['employer_number'], set())
+                if len(ids) != 1:
+                    continue
+                synthetic += team_rows_to_feedback(r, next(iter(ids)), batch_id)
+                by_line[r['line']] = r
+            if synthetic:
+                db.table('lyn_feedback_batches').upsert(dict(id=batch_id, filename=f'טבלת הצוות: {f.name}', uploaded_by=me, complete=False)).execute()
+                for i in range(0, len(synthetic), 200):
+                    db.table('lyn_feedback_rows').upsert(synthetic[i:i + 200]).execute()
+                db.table('lyn_feedback_batches').update({'complete': True}).eq('id', batch_id).execute()
+            # 3. colour, note, responsible and e-mail for every case
+            updates = {}
             for (eid, key), m in matched.items():
+                updates[(eid, key)] = {'status': m['status'], 'notes': m['notes'], 'owner': m['owner'], 'email': ''}
+            for c in build_cases(synthetic):
+                for row in c['rows']:
+                    sr = by_line.get(row['payload'].get('_line'))
+                    if not sr:
+                        continue
+                    u = updates.setdefault((c['employer_id'], c['case_key']), {'status': sr['status'], 'notes': [], 'owner': sr['owner'], 'email': ''})
+                    if order[sr['status']] < order[u['status']]:
+                        u['status'] = sr['status']
+                    if sr['notes'] and sr['notes'] not in u['notes']:
+                        u['notes'].append(sr['notes'])
+                    u['owner'] = u['owner'] or sr['owner']
+                    u['email'] = u['email'] or _sheet_text(sr['raw'].get('דוא״ל חברה מנהלת'))
+            payload = []
+            for (eid, key), u in updates.items():
                 old = meta.get((eid, key), {})
-                owner = id_by_name.get(m['owner'])
                 payload.append({
-                    'employer_id': eid, 'case_key': key, 'status': m['status'],
-                    'notes': '\n'.join(m['notes']) or old.get('notes') or '',
-                    'assignee_id': owner or old.get('assignee_id'),
-                    'contact_email': old.get('contact_email'),
+                    'employer_id': eid, 'case_key': key, 'status': u['status'],
+                    'notes': '\n'.join(u['notes']) or old.get('notes') or '',
+                    'assignee_id': id_by_name.get(u['owner']) or old.get('assignee_id'),
+                    'contact_email': u['email'] or old.get('contact_email'),
                     'updated_by': me, 'updated_at': _now(),
                 })
-            try:
-                for i in range(0, len(payload), 200):
-                    db.table('lyn_feedback_cases').upsert(payload[i:i + 200], on_conflict='employer_id,case_key').execute()
-                st.success(f'עודכנו {len(payload)} מקרים.')
-                st.rerun()
-            except Exception as ex:
-                st.error(f'הייבוא נכשל: {ex}')
+            for i in range(0, len(payload), 200):
+                db.table('lyn_feedback_cases').upsert(payload[i:i + 200], on_conflict='employer_id,case_key').execute()
+            st.success(f'הסנכרון הושלם: {len(matched)} מקרים עודכנו, {len(synthetic)} שורות עובדים חדשות נוספו.')
+            st.rerun()
+        except Exception as ex:
+            st.error(f'הסנכרון נכשל: {ex}')
 
 
 def _count_check(db, rows: list[dict], cases: list[dict], view: list[dict]) -> None:
@@ -432,8 +586,9 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
     if is_admin:
         _rules_admin(db, rules, staff)
 
+    rows = drop_replaced_team_rows(rows)
     cases = build_cases(rows)
-    if is_admin and cases:
+    if is_admin:
         _team_sheet_import(db, cases, meta, staff, me)
     if not cases:
         st.success('אין אי־שיוכים פתוחים בדוחות שנקלטו.')
@@ -452,7 +607,7 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         email = m.get('contact_email') or _route_email(c['company'], c['fund'])
         c.update(owners=owners, owner_names=owner_names, why=why, email=email, meta=m,
                  status=norm_status(m.get('status')), notes=m.get('notes') or '',
-                 agent=d.get('insurance_agent') or '')
+                 agent=d.get('insurance_agent') or c['rows'][0]['payload'].get('סוכן ביטוח') or '')
         # Referents see cases they are responsible for and all cases of their employers.
         if is_admin or me in owners or c['employer_id'] in my_employer_ids:
             table.append(c)
