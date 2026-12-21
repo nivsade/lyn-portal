@@ -27,6 +27,8 @@ from datetime import date
 from openpyxl import load_workbook
 
 from lyn_feedback import CASE, ERROR, FILE, FUND, ID, STATUS, digest, load, norm, pages
+from lyn_employer_match import (CREATE, NO_LINK, SUGGEST_FROM, add_alias, clean_name, label,
+                                 load_aliases, merge_screen, name_map, number_map, suggest)
 from lyn_names import display_name
 from lyn_unmatched import ROUTES
 
@@ -93,6 +95,10 @@ def _month_label(iso: str | None) -> str:
     return f'{iso[5:7]}/{iso[:4]}' if iso else ''
 
 
+def case_key(employer_id: str, p: dict) -> str:
+    return 'g2:' + digest([employer_id, p.get(FUND) or p.get('שם קופה'), p.get(ERROR) or p.get(STATUS), p.get(FILE)])
+
+
 def build_cases(rows: list[dict]) -> list[dict]:
     """Group open movement errors into cases, one per employer/fund/error/file."""
     groups = defaultdict(list)
@@ -100,7 +106,7 @@ def build_cases(rows: list[dict]) -> list[dict]:
         if r['kind'] != 'movement' or absorbed(r['payload'].get(STATUS)):
             continue
         p = r['payload']
-        key = 'g2:' + digest([r['employer_id'], p.get(FUND) or p.get('שם קופה'), p.get(ERROR) or p.get(STATUS), p.get(FILE)])
+        key = case_key(r['employer_id'], p)
         groups[(r['employer_id'], key)].append(r)
     cases = []
     for (eid, key), items in groups.items():
@@ -299,17 +305,21 @@ def read_team_sheet(raw: bytes) -> list[dict]:
     return out
 
 
-def match_team_sheet(sheet_rows: list[dict], cases: list[dict]) -> tuple[dict, list[dict]]:
-    """Map case -> merged sheet info. A case split over several sheet rows keeps the least advanced status."""
-    by_file = defaultdict(list)
+def match_team_sheet(sheet_rows: list[dict], cases: list[dict], ids_by_number: dict | None = None) -> tuple[dict, list[dict]]:
+    """Map case -> merged sheet info. A case split over several sheet rows keeps the least advanced status.
+    ids_by_number lets a sheet number find the employer through its other numbers (card, aliases)."""
+    by_file, by_eid = defaultdict(list), defaultdict(list)
     for c in cases:
         by_file[(norm(c['employer_number']), c['file'])].append(c)
+        by_eid[(c['employer_id'], c['file'])].append(c)
     order = {OPEN: 0, IN_PROGRESS: 1, DONE: 2}
     matched, missing = {}, []
     for r in sheet_rows:
         found = []
         for f in r['files'] or ['']:
-            candidates = by_file.get((r['employer_number'], f), [])
+            candidates = list(by_file.get((r['employer_number'], f), []))
+            for eid in (ids_by_number or {}).get(r['employer_number'], ()):
+                candidates += [c for c in by_eid.get((eid, f), []) if c not in candidates]
             narrowed = [c for c in candidates if r['ids'] & {norm(i) for _, i in c['employees']}]
             if not f:
                 # Rows without a file name only match cases from the same table row type: same employees and error.
@@ -419,13 +429,7 @@ def drop_replaced_team_rows(rows: list[dict]) -> list[dict]:
 
 
 def _employer_map(db) -> dict[str, set]:
-    mapping = defaultdict(set)
-    for e in pages(db.table('employers').select('id,employer_number'), 'id'):
-        mapping[norm(e.get('employer_number'))].add(e['id'])
-    for d in pages(db.table('lyn_employer_details').select('employer_id,employer_identifier'), 'employer_id'):
-        if d.get('employer_identifier'):
-            mapping[norm(d['employer_identifier'])].add(d['employer_id'])
-    return mapping
+    return number_map(db)
 
 
 def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str], me: str) -> None:
@@ -443,11 +447,28 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
         except Exception as ex:
             st.error(f'לא ניתן לקרוא את הקובץ: {ex}')
             return
-        matched, missing = match_team_sheet(sheet_rows, cases)
+        aliases = load_aliases(db)
+        if aliases is None:
+            st.warning('לפני הסנכרון צריך להריץ ב-Supabase את migrations/2026-12-employer-aliases.sql '
+                       '(שמות ומספרים נוספים של מעסיק).')
+            return
+        employers = pages(db.table('employers').select('id,name,employer_number,active'), 'id')
+        mapping = number_map(db, aliases)
+        names = name_map(employers, aliases)
+        matched, missing = match_team_sheet(sheet_rows, cases, mapping)
         new_rows = [r for r in missing if r['status'] != DONE]
         green_skipped = len(missing) - len(new_rows)
-        mapping = _employer_map(db)
-        no_employer = {r['employer_number']: r['employer'] for r in new_rows if not mapping.get(r['employer_number'])}
+        # Employers the sheet names by a number the portal does not know: same cleaned name -> same employer.
+        resolved, unknown = {}, {}
+        for r in new_rows:
+            k = r['employer_number']
+            if mapping.get(k) or k in resolved or k in unknown:
+                continue
+            by_name = names.get(clean_name(r['employer']), set())
+            if len(by_name) == 1:
+                resolved[k] = next(iter(by_name))
+            else:
+                unknown[k] = r['employer']
         ambiguous = {r['employer_number']: r['employer'] for r in new_rows if len(mapping.get(r['employer_number'], ())) > 1}
         counts = defaultdict(int)
         for m in matched.values():
@@ -460,8 +481,34 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
             f"- קיימות בפורטל ויתעדכנו: **{len(matched)}** מקרים ({CHIPS[DONE]} {counts[DONE]} · {CHIPS[IN_PROGRESS]} {counts[IN_PROGRESS]} · {CHIPS[OPEN]} {counts[OPEN]})\n"
             f"- חדשות שייכנסו: **{len(new_rows)}** שורות ({CHIPS[IN_PROGRESS]} {new_counts[IN_PROGRESS]} · {CHIPS[OPEN]} {new_counts[OPEN]})\n"
             f"- ירוקות שלא קיימות בפורטל ולא ייכנסו: **{green_skipped}**")
-        if no_employer:
-            st.info(f'{len(no_employer)} מעסיקים מהטבלה לא קיימים בפורטל וייווצרו: ' + ', '.join(sorted(no_employer.values())))
+        if resolved:
+            st.caption(f'{len(resolved)} מעסיקים מהטבלה זוהו לפי השם (הח.פ בטבלה שונה מזה שבפורטל), והח.פ יישמר אצלם כמספר נוסף.')
+        choice = {}
+        if unknown:
+            st.warning(f'{len(unknown)} מעסיקים מהטבלה לא נמצאו בפורטל לפי ח.פ או שם. '
+                       'בחר לכל אחד לאיזה מעסיק קיים הוא שייך. ח.פ שתשייך יישמר אצל המעסיק כמספר נוסף, '
+                       'כך שבפעם הבאה הוא יזוהה לבד. מעסיק חדש נוצר רק אם תבחר "ליצור מעסיק חדש".')
+            targets = sorted(employers, key=lambda e: clean_name(e.get('name')))
+            labels = {label(e): e for e in targets}
+            rows_per = defaultdict(int)
+            for r in new_rows:
+                rows_per[r['employer_number']] += 1
+            data = []
+            for k, n in sorted(unknown.items(), key=lambda kv: clean_name(kv[1])):
+                best, score = suggest(n, k, targets, aliases)
+                data.append({'ח.פ בטבלה': k, 'מעסיק בטבלה': n, 'שורות': rows_per[k],
+                             'לשייך אל': label(best) if best and score >= SUGGEST_FROM else NO_LINK,
+                             'התאמה': f'{round(score * 100)}%' if best else ''})
+            edited = st.data_editor(
+                pd.DataFrame(data).set_index('ח.פ בטבלה'), key='team_sheet_link', use_container_width=True,
+                disabled=['מעסיק בטבלה', 'שורות', 'התאמה'],
+                column_config={'לשייך אל': st.column_config.SelectboxColumn(
+                    'לשייך אל', options=[NO_LINK, CREATE] + list(labels), required=True, width='large')})
+            for k, row in edited.iterrows():
+                choice[k] = labels.get(row['לשייך אל']) or row['לשייך אל']
+            skipped = sum(rows_per[k] for k, v in choice.items() if v == NO_LINK)
+            if skipped:
+                st.caption(f'{skipped} שורות של מעסיקים שלא שויכו לא ייכנסו בסנכרון הזה.')
         if ambiguous:
             st.warning('מספר מעסיק שמופיע אצל יותר ממעסיק אחד בפורטל; השורות שלו לא ייכנסו עד תיקון הכפילות: ' + ', '.join(sorted(ambiguous.values())))
         if not (matched or new_rows) or not st.button('אישור סנכרון', type='primary', key='team_sheet_confirm'):
@@ -469,10 +516,18 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
         id_by_name = {name: pid for pid, name in staff.items()}
         order = {OPEN: 0, IN_PROGRESS: 1, DONE: 2}
         try:
-            # 1. employers that do not exist yet
-            if no_employer:
-                db.table('employers').insert([dict(name=n or k, employer_number=k, active=True) for k, n in no_employer.items()]).execute()
-                mapping = _employer_map(db)
+            # 1. employers named by another number/name: remember it; new employers only when asked
+            for k, eid in resolved.items():
+                add_alias(db, eid, k, None, me)
+            for k, target in choice.items():
+                if target == NO_LINK:
+                    continue
+                if target == CREATE:
+                    db.table('employers').insert(dict(name=unknown[k] or k, employer_number=k, active=True)).execute()
+                else:
+                    add_alias(db, target['id'], k, unknown[k], me)
+            if resolved or choice:
+                mapping = number_map(db)
             # 2. team rows that are in no report -> report-like rows in their own batch
             batch_id = 'team-' + hashlib.sha256(raw_file).hexdigest()
             synthetic, by_line, by_key = [], {}, {}
@@ -598,13 +653,19 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
     cases = build_cases(rows)
     if is_admin:
         _team_sheet_import(db, cases, meta, staff, me)
+        merge_screen(db, me)
     if not cases:
         st.success('אין אי־שיוכים פתוחים בדוחות שנקלטו.')
         return
 
     my_employer_ids = {e['id'] for e in my_employers}
+    portal = {e['id']: e for e in all_employers}
     table = []
     for c in cases:
+        # Show the employer as the portal knows it, not as the report or sheet spelled it.
+        e = portal.get(c['employer_id']) or {}
+        c['employer_name'] = e.get('name') or c['employer_name']
+        c['employer_number'] = e.get('employer_number') or c['employer_number']
         m = meta.get((c['employer_id'], c['case_key']), {})
         owners, why = responsible_for(c, m, rules or [], referents, staff)
         d = details.get(c['employer_id'], {})
