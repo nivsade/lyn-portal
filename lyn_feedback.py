@@ -63,6 +63,10 @@ def import_page(profile,db,employers):
         for e in all_employers:mapping[norm(e.get('employer_number'))].add(e['id'])
         for d in pages(db.table('lyn_employer_details').select('employer_id,employer_identifier'),'employer_id'):
             if d.get('employer_identifier'):mapping[norm(d.get('employer_identifier'))].add(d['employer_id'])
+        try:  # other numbers saved on an employer (merge / team-sheet sync)
+            for a in pages(db.table('lyn_employer_aliases').select('employer_id,alias_number'),'employer_id'):
+                if a.get('alias_number'):mapping[norm(a['alias_number'])].add(a['employer_id'])
+        except Exception:pass
         missing=defaultdict(int); ambiguous=defaultdict(int); names={}
         for r in rows:
             k=r['payload'][ID]; names.setdefault(k,r['payload'].get('שם מעסיק') or '')
@@ -75,7 +79,7 @@ def import_page(profile,db,employers):
         if missing:
             st.warning(f'{sum(missing.values())} שורות שייכות ל-{len(missing)} מעסיקים שלא קיימים בפורטל.')
             st.dataframe([{'מזהה':k,'מעסיק':names[k],'שורות':v} for k,v in missing.items()],hide_index=True)
-            create=st.checkbox('ליצור את המעסיקים החסרים ולקלוט גם את השורות שלהם',value=True,key='feedback_create_missing')
+            create=st.checkbox('ליצור את המעסיקים החסרים ולקלוט גם את השורות שלהם',value=False,key='feedback_create_missing',help='לפני שיוצרים, כדאי לבדוק שהמעסיק לא קיים בשם או ח.פ אחר. אפשר לאחד כפולים אחר כך במסך אי־שיוכים.')
         if ambiguous:
             st.warning('מספר המעסיק מופיע אצל יותר ממעסיק אחד בפורטל. השורות האלה לא ייקלטו עד שמתקנים את הכפילות בניהול מערכת.')
             st.dataframe([{'מזהה':k,'מעסיק':names[k],'שורות':v} for k,v in ambiguous.items()],hide_index=True)

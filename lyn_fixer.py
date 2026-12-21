@@ -72,9 +72,16 @@ def _find_employer(db, numbers: list[str]) -> tuple[dict | None, str]:
         if norm(e.get('employer_number')) in wanted:
             found[e['id']] = e
     if not found:
-        for d in pages(db.table('lyn_employer_details').select('employer_id,employer_identifier'), 'employer_id'):
-            if norm(d.get('employer_identifier')) in wanted:
-                rows = db.table('employers').select('id,name,employer_number,active').eq('id', d['employer_id']).execute().data
+        links = [(d['employer_id'], d.get('employer_identifier'))
+                 for d in pages(db.table('lyn_employer_details').select('employer_id,employer_identifier'), 'employer_id')]
+        try:  # other numbers saved on an employer (merge / team-sheet sync)
+            links += [(a['employer_id'], a.get('alias_number'))
+                      for a in pages(db.table('lyn_employer_aliases').select('employer_id,alias_number'), 'employer_id')]
+        except Exception:
+            pass
+        for eid, number in links:
+            if number and norm(number) in wanted:
+                rows = db.table('employers').select('id,name,employer_number,active').eq('id', eid).execute().data
                 for e in rows or []:
                     found[e['id']] = e
     if len(found) == 1:
