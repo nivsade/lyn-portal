@@ -1027,7 +1027,7 @@ def main() -> None:
         st.write(display_name(profile.get("full_name"), profile.get("email")))
         st.caption(f"{ROLES_HE[profile['role']]} · {profile.get('office_name') or ''}")
         if profile["role"] in {"admin", "referent"}:
-            pages = ["לקוחות", "אי־שיוכים", "עוזר AI", "קבצים חשובים", "תיקון קבצים", "העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
+            pages = ["לקוחות", "תיקון קבצים", "אי־שיוכים", "עוזר AI", "קבצים חשובים", "העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
         else:
             pages = ["העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
         if profile["role"] == "admin":

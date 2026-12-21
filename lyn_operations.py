@@ -6,6 +6,7 @@ from lyn_monthly import monthly_page, monthly_history
 from lyn_management import activity_card
 from lyn_feedback import import_page, feedback_view
 from lyn_unmatched_board import unmatched_board
+from lyn_debts import debts_tab
 
 INTERNAL = {'admin', 'referent'}
 
@@ -73,7 +74,7 @@ def operations_page(profile, db, employers):
     eid = selected['id']
     st.subheader(selected['name'])
     st.caption(f"מזהה מעסיק: {selected.get('employer_number') or 'לא הוזן'}")
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(['כרטיס מעסיק','ייפויי כוח','אי־שיוכים','משימות','קבצים','אסמכתאות'])
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(['כרטיס מעסיק','ייפויי כוח','אי־שיוכים','חובות עבר','משימות','קבצים','אסמכתאות'])
     with tab1:
         activity_card(profile, db, eid)
         monthly_history(db, eid)
@@ -112,6 +113,8 @@ def operations_page(profile, db, employers):
         _show(_records(db, 'lyn_unmatched_cases', eid), ['employee_identifier','employee_first_name','employee_last_name','fund_name','report_month','error_type','error_detail','handling_status','reported_contributions'])
         feedback_view(profile, db, [selected], key='client_feedback', only_issues=True)
     with tab4:
+        debts_tab(profile, db, eid)
+    with tab5:
         tasks = _records(db, 'lyn_tasks', eid)
         _show(tasks, ['title','status','priority','due_date','description'])
         with st.form('new_task'):
@@ -134,8 +137,8 @@ def operations_page(profile, db, employers):
                     db.table('lyn_tasks').update({'status':'הושלמה'}).eq('id',chosen['id']).eq('employer_id',eid).execute()
                     st.rerun()
                 except Exception as ex: st.error(str(ex))
-    with tab5:
+    with tab6:
         _employer_files(db, eid)
 
-    with tab6:
+    with tab7:
         receipt_history(db, [selected], "client_receipts")
