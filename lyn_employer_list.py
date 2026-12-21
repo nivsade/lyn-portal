@@ -309,8 +309,98 @@ def compare_page(db, me: str | None) -> None:
         st.success('כל המעסיקים ברשימה תואמים לפורטל.')
 
     if extra:
-        with st.expander(f'מעסיקים בפורטל שלא נמצאו ברשימה ({len(extra)})'):
-            st.caption('לידיעה בלבד. אולי מעסיקים ישנים, או שחסרים ברשימה.')
-            st.dataframe(pd.DataFrame([{'מעסיק': e.get('name'), 'מספר': e.get('employer_number'),
-                                        'פעיל': '✔' if e.get('active') else ''} for e in extra]),
-                         hide_index=True, use_container_width=True)
+        _extra_section(db, me, extra, [r['target'] for r in result if r['target'] and r['state'] != MISSING], aliases)
+
+
+DEL, INACTIVE, MERGE_TO, KEEP_IT = 'למחוק', 'להפוך ללא פעיל', 'לאחד אל המוצע', 'להשאיר'
+
+
+def _counts(db, table: str, order: str) -> dict:
+    out = defaultdict(int)
+    try:
+        for r in pages(db.table(table).select(f'employer_id,{order}'), order):
+            out[r['employer_id']] += 1
+    except Exception:
+        pass
+    return out
+
+
+def delete_employer(db, employer: dict) -> None:
+    eid = employer['id']
+    paths = [u['storage_path'] for u in (db.table('uploads').select('storage_path').eq('employer_id', eid).execute().data or [])
+             if u.get('storage_path')]
+    for table in ('lyn_feedback_cases', 'lyn_feedback_rows', 'lyn_monthly_tracking', 'lyn_debts', 'uploads'):
+        try:
+            db.table(table).delete().eq('employer_id', eid).execute()
+        except Exception:
+            pass
+    db.table('employers').delete().eq('id', eid).execute()
+    if paths:
+        try:
+            db.storage.from_('xml-files').remove(paths)
+        except Exception:
+            pass
+
+
+def _extra_section(db, me, extra: list[dict], in_list: list[dict], aliases) -> None:
+    st.markdown(f'#### מעסיקים בפורטל שלא נמצאו ברשימה ({len(extra)})')
+    st.caption('אם הרשימה כוללת את כל המעסיקים, אלה כנראה מיותרים. לכל אחד מוצע המעסיק הדומה לו ביותר מהרשימה. '
+               '"לאחד אל המוצע" מעביר אליו את האי־שיוכים והקבצים, ושומר את השם והמספר כשם/מספר נוסף. '
+               '"למחוק" מוחק את המעסיק עם כל מה ששמור עליו. מי שיש לו קבצים או רפרנטית מסומן כברירת מחדל "להשאיר".')
+    files = _counts(db, 'uploads', 'id')
+    rows = _counts(db, 'lyn_feedback_rows', 'row_key')
+    links = _counts(db, 'user_employers', 'user_id')
+    targets = {t['id']: t for t in in_list}
+    data = []
+    for e in sorted(extra, key=lambda e: clean_name(e.get('name'))):
+        best, score = suggest(e.get('name'), e.get('employer_number'), list(targets.values()), aliases)
+        has_data = files[e['id']] or links[e['id']]
+        if best and score >= SUGGEST_FROM:
+            action = MERGE_TO
+        elif has_data:
+            action = KEEP_IT
+        else:
+            action = DEL
+        data.append({'id': e['id'], 'פעולה': action, 'מעסיק': e.get('name') or '', 'מספר': e.get('employer_number') or '',
+                     'קבצים': files[e['id']], 'שורות אי־שיוך': rows[e['id']], 'רפרנטיות': links[e['id']],
+                     'הכי דומה ברשימה': label(best) if best else '', 'התאמה': f'{round(score * 100)}%' if best else '',
+                     '_target': best['id'] if best else None})
+    df = pd.DataFrame(data).set_index('id')
+    edited = st.data_editor(
+        df.drop(columns=['_target']), key='emp_extra_editor', use_container_width=True,
+        disabled=['מעסיק', 'מספר', 'קבצים', 'שורות אי־שיוך', 'רפרנטיות', 'הכי דומה ברשימה', 'התאמה'],
+        column_config={'פעולה': st.column_config.SelectboxColumn('פעולה', options=[DEL, MERGE_TO, INACTIVE, KEEP_IT], required=True)})
+    plan = {eid: a for eid, a in edited['פעולה'].items() if a != KEEP_IT}
+    n = defaultdict(int)
+    for a in plan.values():
+        n[a] += 1
+    st.caption('יבוצע: ' + (' · '.join(f'{a} {c}' for a, c in n.items()) or 'כלום'))
+    risky = [eid for eid, a in plan.items() if a == DEL and (df.at[eid, 'קבצים'] or df.at[eid, 'שורות אי־שיוך'])]
+    if risky:
+        st.warning(f'{len(risky)} מהמעסיקים למחיקה יש להם קבצים או אי־שיוכים, והם יימחקו יחד איתם.')
+    sure = st.checkbox('בדקתי את הרשימה ואני מאשר', key='emp_extra_sure') if n[DEL] else True
+    if st.button('ביצוע למעסיקים שלא ברשימה', key='emp_extra_run', disabled=not plan or not sure):
+        by_id = {e['id']: e for e in extra}
+        problems = []
+        for eid, action in plan.items():
+            e = by_id[eid]
+            try:
+                if action == DEL:
+                    delete_employer(db, e)
+                elif action == INACTIVE:
+                    db.table('employers').update({'active': False}).eq('id', eid).execute()
+                elif action == MERGE_TO:
+                    target = targets.get(df.at[eid, '_target'])
+                    if not target:
+                        problems.append(f"{e.get('name')}: אין מעסיק מוצע")
+                        continue
+                    p = merge_employers(db, e, target, me)
+                    if p:
+                        problems.append(f"{e.get('name')}: " + '; '.join(p))
+            except Exception as ex:
+                problems.append(f"{e.get('name')}: {ex}")
+        if problems:
+            st.error('לא הושלמו:\n\n' + '\n'.join(f'- {p}' for p in problems))
+        else:
+            st.success('בוצע.')
+            st.rerun()
