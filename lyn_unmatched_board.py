@@ -475,13 +475,20 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
                 mapping = _employer_map(db)
             # 2. team rows that are in no report -> report-like rows in their own batch
             batch_id = 'team-' + hashlib.sha256(raw_file).hexdigest()
-            synthetic, by_line = [], {}
+            synthetic, by_line, by_key = [], {}, {}
             for r in new_rows:
                 ids = mapping.get(r['employer_number'], set())
                 if len(ids) != 1:
                     continue
-                synthetic += team_rows_to_feedback(r, next(iter(ids)), batch_id)
                 by_line[r['line']] = r
+                for row in team_rows_to_feedback(r, next(iter(ids)), batch_id):
+                    # the same employee can appear twice in the sheet; the database takes one row per key
+                    first = by_key.get(row['row_key'])
+                    if first:
+                        first['payload'].setdefault('_lines', [first['payload']['_line']]).append(r['line'])
+                        continue
+                    by_key[row['row_key']] = row
+                    synthetic.append(row)
             if synthetic:
                 db.table('lyn_feedback_batches').upsert(dict(id=batch_id, filename=f'טבלת הצוות: {f.name}', uploaded_by=me, complete=False)).execute()
                 for i in range(0, len(synthetic), 200):
@@ -493,16 +500,17 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
                 updates[(eid, key)] = {'status': m['status'], 'notes': m['notes'], 'owner': m['owner'], 'email': ''}
             for c in build_cases(synthetic):
                 for row in c['rows']:
-                    sr = by_line.get(row['payload'].get('_line'))
-                    if not sr:
-                        continue
-                    u = updates.setdefault((c['employer_id'], c['case_key']), {'status': sr['status'], 'notes': [], 'owner': sr['owner'], 'email': ''})
-                    if order[sr['status']] < order[u['status']]:
-                        u['status'] = sr['status']
-                    if sr['notes'] and sr['notes'] not in u['notes']:
-                        u['notes'].append(sr['notes'])
-                    u['owner'] = u['owner'] or sr['owner']
-                    u['email'] = u['email'] or _sheet_text(sr['raw'].get('דוא״ל חברה מנהלת'))
+                    for line in row['payload'].get('_lines') or [row['payload'].get('_line')]:
+                        sr = by_line.get(line)
+                        if not sr:
+                            continue
+                        u = updates.setdefault((c['employer_id'], c['case_key']), {'status': sr['status'], 'notes': [], 'owner': sr['owner'], 'email': ''})
+                        if order[sr['status']] < order[u['status']]:
+                            u['status'] = sr['status']
+                        if sr['notes'] and sr['notes'] not in u['notes']:
+                            u['notes'].append(sr['notes'])
+                        u['owner'] = u['owner'] or sr['owner']
+                        u['email'] = u['email'] or _sheet_text(sr['raw'].get('דוא״ל חברה מנהלת'))
             payload = []
             for (eid, key), u in updates.items():
                 old = meta.get((eid, key), {})
