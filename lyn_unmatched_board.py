@@ -95,6 +95,22 @@ def _month_label(iso: str | None) -> str:
     return f'{iso[5:7]}/{iso[:4]}' if iso else ''
 
 
+def _prev_month(iso: str | None) -> str | None:
+    if not iso:
+        return None
+    d = date.fromisoformat(iso[:10])
+    return date(d.year - (d.month == 1), 12 if d.month == 1 else d.month - 1, 1).isoformat()
+
+
+def salary_month(r: dict) -> str | None:
+    """Salary month of a row. Team-sheet rows often have only the reporting month,
+    and salary is usually the month before it."""
+    p = r.get('payload') or {}
+    if p.get('_source') == TEAM_SOURCE and not _sheet_month(p.get('חודש משכורת')):
+        return _prev_month(_sheet_month(p.get('חודש דיווח'))) or r.get('salary_month')
+    return r.get('salary_month')
+
+
 def case_key(employer_id: str, p: dict) -> str:
     return 'g2:' + digest([employer_id, p.get(FUND) or p.get('שם קופה'), p.get(ERROR) or p.get(STATUS), p.get(FILE)])
 
@@ -111,7 +127,7 @@ def build_cases(rows: list[dict]) -> list[dict]:
     cases = []
     for (eid, key), items in groups.items():
         p = items[0]['payload']
-        months = sorted({r['salary_month'] for r in items if r['salary_month']})
+        months = sorted({m for m in map(salary_month, items) if m})
         cases.append({
             'employer_id': eid,
             'case_key': key,
@@ -229,7 +245,17 @@ def _draft(case: dict, email: str) -> None:
     is_43 = ERROR_43 in case['error']
     title = 'שגיאה 43' if is_43 else 'בירור שיוך'
     subject = f'{case["employer_name"]} – ח.פ. {hp} – {title}' + (f' – שכר {months}' if months else '')
-    people = '\n'.join(f'חודש {months or "[להשלמה]"} {name} {ident}'.strip() for name, ident in case['employees'])
+    per_person = defaultdict(set)
+    for r in case.get('rows') or []:
+        pl = r['payload']
+        name = ' '.join(x for x in [str(pl.get('שם פרטי') or '').strip(), str(pl.get('שם משפחה') or '').strip()] if x)
+        m = salary_month(r)
+        if m:
+            per_person[(name, str(pl.get('מספר מזהה עובד') or '').strip())].add(m)
+    def month_of(key):
+        ms = sorted(per_person.get(key) or [])
+        return ', '.join(_month_label(m).replace('/', '') for m in ms) if ms else (months or '[להשלמה]')
+    people = '\n'.join(f'חודש שכר {month_of((name, ident))} {name} {ident}'.strip() for name, ident in case['employees'])
     if is_43:
         body = f'היי,\n\nמדוע לא שויך?\n\n{people}\n\n{case["file"]}'
     else:
@@ -382,7 +408,7 @@ def team_rows_to_feedback(sheet_row: dict, employer_id: str, batch_id: str) -> l
     """Turn a team-sheet row that is not in any loaded report into report-like rows, one per employee."""
     raw = sheet_row['raw']
     get = lambda *names: next((raw.get(n) for n in names if raw.get(n) not in (None, '')), None)
-    month = _sheet_month(get('חודש משכורת')) or _sheet_month(get('חודש דיווח'))
+    month = _sheet_month(get('חודש משכורת')) or _prev_month(_sheet_month(get('חודש דיווח')))
     out = []
     for first, last, ident in _sheet_people(sheet_row['emp_text']):
         payload = {
@@ -599,7 +625,7 @@ def _count_check(db, rows: list[dict], cases: list[dict], view: list[dict]) -> N
         counts = defaultdict(int)
         for c in cases:
             counts[c['status']] += 1
-        months = sorted({r['salary_month'] for r in open_rows if r['salary_month']})
+        months = sorted({m for m in map(salary_month, open_rows) if m})
         st.markdown(
             f"""
 1. דוחות היזונים שנקלטו לפורטל: **{sum(1 for b in batches if b.get('complete'))}**
