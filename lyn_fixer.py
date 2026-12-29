@@ -109,6 +109,41 @@ def _mark_file_loaded(db, employer_id: str, month: str, profile: dict) -> None:
                                                  'status': 'טרם דווח', 'updated_by': profile['id'], 'updated_at': now}).execute()
 
 
+RECEIPTS_BUCKET = 'lyn-bank-receipts'
+
+
+def _save_receipts(db, profile: dict, employer: dict, receipts: list) -> int:
+    """Receipts uploaded with the file go to the employer's receipts (אסמכתאות), once each."""
+    saved = 0
+    for r in receipts or []:
+        content = _as_bytes(r['bytes'])
+        months = sorted(r.get('months') or [])
+        if not months or not content.startswith(b'%PDF-'):
+            continue
+        month = months[-1]
+        name = Path(r['name']).name
+        try:
+            dup = (db.table('lyn_bank_receipts').select('id').eq('employer_id', employer['id'])
+                   .eq('salary_month', month).eq('file_name', name).eq('file_size', len(content)).limit(1).execute().data)
+            if dup:
+                continue
+            path = f'{employer["id"]}/{month[:4]}/{month[5:7]}/{uuid.uuid4()}.pdf'
+            db.storage.from_(RECEIPTS_BUCKET).upload(path, content, {'content-type': 'application/pdf', 'upsert': 'false'})
+            label = ', '.join(m[5:7] + '/' + m[:4] for m in months)
+            notes = f'נשמר מתיקון קבצים · אסמכתא {r.get("reference") or "?"} · {r.get("amount") or "?"} ₪ · חודשים {label}'
+            try:
+                db.table('lyn_bank_receipts').insert(dict(employer_id=employer['id'], salary_month=month, file_name=name,
+                                                          storage_path=path, uploaded_by=profile['id'], file_size=len(content),
+                                                          notes=notes)).execute()
+            except Exception:
+                db.storage.from_(RECEIPTS_BUCKET).remove([path])
+                raise
+            saved += 1
+        except Exception:
+            continue
+    return saved
+
+
 def save_fixed_files(db, profile: dict, info: dict) -> dict:
     """Save the fixed file for the employer and month found in the file. Returns a result for display."""
     employer, problem = _find_employer(db, info.get('employer_ids') or [])
@@ -126,8 +161,10 @@ def save_fixed_files(db, profile: dict, info: dict) -> dict:
     except Exception:
         return {'ok': False, 'message': 'הקובץ ירד למחשב אבל לא נשמר בפורטל: יש להריץ קודם את migrations/2026-12-xml-fixer.sql ב-Supabase.'}
     result = {'ok': True, 'employer': employer, 'month': month, 'months': months}
+    receipts = info.get('receipts') or []
     if existing:
-        result['message'] = f'הקובץ המתוקן כבר שמור בפורטל עבור {employer["name"]}.'
+        result['receipts'] = _save_receipts(db, profile, employer, receipts)
+        result['message'] = f'הקובץ המתוקן כבר שמור בפורטל עבור {employer["name"]}.' + _receipts_note(result['receipts'], receipts)
         return result
     batch = uuid.uuid4().hex[:8]
     # Only the fixed file is kept; the original is not saved.
@@ -164,8 +201,20 @@ def save_fixed_files(db, profile: dict, info: dict) -> dict:
         result['tracking'] = True
     except Exception:
         result['tracking'] = False
-    result['message'] = f'נשמר בפורטל: {employer["name"]}, חודש שכר {month[5:7]}/{month[:4]} (הקובץ המתוקן).'
+    result['receipts'] = _save_receipts(db, profile, employer, receipts)
+    result['message'] = (f'נשמר בפורטל: {employer["name"]}, חודש שכר {month[5:7]}/{month[:4]} (הקובץ המתוקן).'
+                         + _receipts_note(result['receipts'], receipts))
     return result
+
+
+def _receipts_note(saved: int, receipts: list) -> str:
+    if not receipts:
+        return ''
+    if saved == len(receipts):
+        return f' גם {saved} אסמכתאות נשמרו באסמכתאות המעסיק.' if saved > 1 else ' גם האסמכתא נשמרה באסמכתאות המעסיק.'
+    if saved:
+        return f' נשמרו {saved} מתוך {len(receipts)} אסמכתאות (השאר כבר שמורות או שהשמירה נכשלה).'
+    return ' האסמכתא כבר שמורה באסמכתאות המעסיק או שלא נשמרה.'
 
 
 def _saved_panel(db, profile: dict, months_he: dict) -> None:
