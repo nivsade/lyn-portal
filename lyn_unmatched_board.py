@@ -30,7 +30,7 @@ from lyn_feedback import CASE, ERROR, FILE, FUND, ID, STATUS, digest, load, load
 from lyn_employer_match import (CREATE, NO_LINK, SUGGEST_FROM, add_alias, clean_name, label,
                                  load_aliases, merge_screen, name_map, number_map, suggest)
 from lyn_names import display_name
-from lyn_unmatched import ROUTES
+from lyn_unmatched import insurer_of, product_of, route
 
 OPEN, IN_PROGRESS, DONE = 'פתוח', 'בטיפול', 'בוצע'
 STATES = [OPEN, IN_PROGRESS, DONE]
@@ -75,20 +75,14 @@ def _employees(rows: list[dict]) -> list[tuple[str, str]]:
     return list(seen)
 
 
-def _product(fund_name: str) -> str:
-    if 'פנסי' in fund_name:
-        return 'פנסיה'
-    if 'השתלמות' in fund_name or 'גמל' in fund_name:
-        return 'גמל והשתלמות'
-    return 'ביטוח מנהלים'
+def route_for(company: str, fund_name: str, error: str = '') -> tuple[str, str]:
+    """Collection address for a case: institution from the company/fund name, product from the fund name."""
+    insurer = insurer_of(company) or insurer_of(fund_name)
+    return route(insurer, product_of(fund_name or ''), error)
 
 
-def _route_email(company: str, fund_name: str) -> str:
-    text = f'{company} {fund_name}'
-    for insurer, products in ROUTES.items():
-        if insurer in text:
-            return products.get(_product(fund_name), ('', ''))[0]
-    return ''
+def _route_email(company: str, fund_name: str, error: str = '') -> str:
+    return route_for(company, fund_name, error)[0]
 
 
 def _month_label(iso: str | None) -> str:
@@ -262,11 +256,17 @@ def _draft(case: dict, email: str) -> None:
         body = (f'היי,\n\nמעסיק: {case["employer_name"]} | ח.פ.: {hp}\nקופה: {case["fund"]}\n'
                 f'שגיאה: {case["error"]}\n\n{people}\n\nקובץ: {case["file"]}\n\n'
                 'נבקש לבדוק מדוע הרשומה לא נקלטה ומה נדרש לתיקון.')
-    st.text_input('אל', email or '[לא ידועה כתובת – יש להשלים]', key='unmatched_draft_to_' + case['case_key'])
+    if case.get('meta', {}).get('contact_email'):
+        st.caption('כתובת שהוזנה ידנית במקרה הזה.')
+    else:
+        st.caption('כתובת: ' + route_for(case['company'], case['fund'], case['error'])[1])
+    email = st.text_input('אל', email or '', placeholder='לא ידועה כתובת – יש להשלים',
+                          key='unmatched_draft_to_' + case['case_key']).strip()
     st.text_input('נושא', subject, key='unmatched_draft_subject_' + case['case_key'])
     st.text_area('תוכן', body, height=220, key='unmatched_draft_body_' + case['case_key'])
     if email:
-        st.link_button('פתיחת הטיוטה בתוכנת המייל', f'mailto:{quote(email)}?subject={quote(subject)}&body={quote(body)}')
+        to = ','.join(x.strip() for x in email.replace(';', ',').split(',') if x.strip())
+        st.link_button('פתיחת הטיוטה בתוכנת המייל', f'mailto:{quote(to, safe="@,")}?subject={quote(subject)}&body={quote(body)}')
 
 
 def _fill_status(cell) -> str:
@@ -703,7 +703,7 @@ def collect_cases(db) -> dict:
             owner_names = d['lyn_owner_name']
         else:
             owner_names = ', '.join(staff[o] for o in owners) or UNASSIGNED
-        email = m.get('contact_email') or _route_email(c['company'], c['fund'])
+        email = m.get('contact_email') or _route_email(c['company'], c['fund'], c['error'])
         status = norm_status(m.get('status'))
         t = timeline.get((c['employer_id'], c['case_key']), {})
         c.update(owners=owners, owner_names=owner_names, why=why, email=email, meta=m,
@@ -890,7 +890,7 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         payload = []
         for k in changed:
             c = by_key[k]
-            default_email = _route_email(c['company'], c['fund'])
+            default_email = _route_email(c['company'], c['fund'], c['error'])
             email = str(edited.at[k, 'דוא״ל לפנייה'] or '').strip()
             payload.append({
                 'employer_id': c['employer_id'], 'case_key': c['case_key'],
