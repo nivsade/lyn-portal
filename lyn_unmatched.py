@@ -10,8 +10,9 @@ GUIDE = 'לפי מדריך LYN'
 GENERAL = 'כתובת כללית של הגוף – אין במדריך כתובת גבייה ייעודית למוצר'
 PRODUCTS = ['פנסיה', 'ביטוח מנהלים', 'גמל', 'השתלמות']
 ROUTES = {
-    'כלל': {'פנסיה': 'takanotpensia@clal-ins.co.il', 'ביטוח מנהלים': 'takanotha@clal-ins.co.il',
-            'גמל': 'takanotgemel@clal-ins.co.il', 'השתלמות': 'takanotgemel@clal-ins.co.il',
+    'כלל': {'פנסיה': 'takanotpensia@clal-ins.co.il, sherutmetafel@clal-ins.co.il', 'ביטוח מנהלים': 'takanotha@clal-ins.co.il',
+            'גמל': 'takanotgemel@clal-ins.co.il, sherutmetafel@clal-ins.co.il',
+            'השתלמות': 'takanotgemel@clal-ins.co.il, sherutmetafel@clal-ins.co.il',
             'כללי': 'sherutmetafel@clal-ins.co.il'},
     'מגדל': {'פנסיה': 'maslekashirut@migdal.co.il', 'ביטוח מנהלים': 'mislaka@migdal.co.il, sherutmasleka@migdal.co.il',
              'גמל': 'metafelgemel3@migdal.co.il', 'השתלמות': 'metafelgemel3@migdal.co.il',
