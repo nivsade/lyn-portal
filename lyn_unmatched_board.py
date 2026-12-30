@@ -26,7 +26,7 @@ from datetime import date
 
 from openpyxl import load_workbook
 
-from lyn_feedback import CASE, ERROR, FILE, FUND, ID, STATUS, digest, load, norm, pages
+from lyn_feedback import CASE, ERROR, FILE, FUND, ID, STATUS, digest, load, load_history, norm, pages
 from lyn_employer_match import (CREATE, NO_LINK, SUGGEST_FROM, add_alias, clean_name, label,
                                  load_aliases, merge_screen, name_map, number_map, suggest)
 from lyn_names import display_name
@@ -650,43 +650,47 @@ def _count_check(db, rows: list[dict], cases: list[dict], view: list[dict]) -> N
                    'דוח של חודש אחד מכיל רק את התנועות של אותו דוח, וטבלת הצוות מצטברת מכמה חודשים.')
 
 
-def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
-    if profile.get('role') not in ('admin', 'referent') or not profile.get('active'):
-        st.error('אין הרשאה.')
-        return
-    st.title('אי־שיוכים')
-    st.caption('המקרים נבנים מדוחות ההיזונים שנקלטו מהמסלקה. מקרה נעלם מהרשימה כשדוח חדש מראה שהרשומה נקלטה.')
-    is_admin = profile['role'] == 'admin'
-    me = profile['id']
+def case_timeline(history: dict) -> dict:
+    """When each case was first seen in a report, and when a later report showed all
+    of its rows absorbed. (employer_id, case_key) -> {'opened': iso, 'absorbed': iso | None}."""
+    out = {}
+    for obs in history.values():
+        for i, (when, r) in enumerate(obs):
+            if r['kind'] != 'movement' or absorbed(r['payload'].get(STATUS)):
+                continue
+            k = (r['employer_id'], case_key(r['employer_id'], r['payload']))
+            t = out.setdefault(k, {'opened': when, 'absorbed': '', 'open_rows': 0,
+                                   'error': r['payload'].get(ERROR) or r['payload'].get(STATUS) or ''})
+            t['opened'] = min(t['opened'], when)
+            if i == len(obs) - 1:
+                t['open_rows'] += 1
+            else:
+                later = next((w for w, x in obs[i + 1:] if x['kind'] == 'movement' and absorbed(x['payload'].get(STATUS))), None)
+                if later is None:
+                    t['open_rows'] += 1
+                else:
+                    t['absorbed'] = max(t['absorbed'], later)
+    for t in out.values():
+        if t['open_rows'] or not t['absorbed']:
+            t['absorbed'] = None
+    return out
 
-    try:
-        staff = _staff(db)
-        # Every employer, active or not: an unabsorbed contribution still needs handling.
-        all_employers = pages(db.table('employers').select('id,name,employer_number,active'), 'id')
-        all_ids = [e['id'] for e in all_employers]
-        rows = load(db, all_ids)
-        meta = _load_cases_meta(db, all_ids)
-        referents = _referents_by_employer(db, all_ids, staff)
-        details = _details(db, all_ids)
-    except Exception as ex:
-        st.error(f'טעינת אי־השיוכים נכשלה. יש לוודא שעדכוני מסד הנתונים הותקנו. ({ex})')
-        return
+
+def collect_cases(db) -> dict:
+    """Every case with its responsible people, status and dates. Shared by the board and the weekly status."""
+    staff = _staff(db)
+    # Every employer, active or not: an unabsorbed contribution still needs handling.
+    all_employers = pages(db.table('employers').select('id,name,employer_number,active'), 'id')
+    all_ids = [e['id'] for e in all_employers]
+    rows, history = load_history(db, all_ids)
+    meta = _load_cases_meta(db, all_ids)
+    referents = _referents_by_employer(db, all_ids, staff)
+    details = _details(db, all_ids)
     rules = _load_rules(db)
-    if is_admin:
-        _rules_admin(db, rules, staff)
-
     rows = drop_replaced_team_rows(rows)
     cases = build_cases(rows)
-    if is_admin:
-        _team_sheet_import(db, cases, meta, staff, me)
-        merge_screen(db, me)
-    if not cases:
-        st.success('אין אי־שיוכים פתוחים בדוחות שנקלטו.')
-        return
-
-    my_employer_ids = {e['id'] for e in my_employers}
+    timeline = case_timeline(history)
     portal = {e['id']: e for e in all_employers}
-    table = []
     for c in cases:
         # Show the employer as the portal knows it, not as the report or sheet spelled it.
         e = portal.get(c['employer_id']) or {}
@@ -700,12 +704,72 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         else:
             owner_names = ', '.join(staff[o] for o in owners) or UNASSIGNED
         email = m.get('contact_email') or _route_email(c['company'], c['fund'])
+        status = norm_status(m.get('status'))
+        t = timeline.get((c['employer_id'], c['case_key']), {})
         c.update(owners=owners, owner_names=owner_names, why=why, email=email, meta=m,
-                 status=norm_status(m.get('status')), notes=m.get('notes') or '',
+                 status=status, notes=m.get('notes') or '',
+                 opened_at=(t.get('opened') or m.get('created_at') or '')[:10] or None,
+                 closed_at=(m.get('updated_at') or '')[:10] or None if status == DONE else None,
                  agent=d.get('insurance_agent') or c['rows'][0]['payload'].get('סוכן ביטוח') or '')
-        # Referents see cases they are responsible for and all cases of their employers.
-        if is_admin or me in owners or c['employer_id'] in my_employer_ids:
-            table.append(c)
+    # Cases that left the list because a later report showed them absorbed.
+    live = {(c['employer_id'], c['case_key']) for c in cases}
+    gone = []
+    for k, t in timeline.items():
+        if k in live or not t.get('absorbed'):
+            continue
+        m = meta.get(k, {})
+        owners, _ = responsible_for({'employer_id': k[0], 'error': t.get('error') or ''}, m, rules or [], referents, staff)
+        gone.append({'employer_id': k[0], 'case_key': k[1], 'owners': owners,
+                     'opened_at': t['opened'][:10], 'closed_at': t['absorbed'][:10], 'status': DONE})
+    return dict(staff=staff, all_employers=all_employers, rows=rows, cases=cases, meta=meta,
+                rules=rules, gone=gone)
+
+
+def visible_cases(profile: dict, cases: list[dict], my_employer_ids: set) -> list[dict]:
+    """Referents see cases they are responsible for and all cases of their employers."""
+    me = profile['id']
+    if profile.get('role') == 'admin':
+        return list(cases)
+    return [c for c in cases if me in c['owners'] or c['employer_id'] in my_employer_ids]
+
+
+def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
+    if profile.get('role') not in ('admin', 'referent') or not profile.get('active'):
+        st.error('אין הרשאה.')
+        return
+    st.title('אי־שיוכים')
+    st.caption('המקרים נבנים מדוחות ההיזונים שנקלטו מהמסלקה. מקרה נעלם מהרשימה כשדוח חדש מראה שהרשומה נקלטה.')
+    is_admin = profile['role'] == 'admin'
+    me = profile['id']
+
+    try:
+        data = collect_cases(db)
+    except Exception as ex:
+        st.error(f'טעינת אי־השיוכים נכשלה. יש לוודא שעדכוני מסד הנתונים הותקנו. ({ex})')
+        return
+    staff, rows, cases, meta, rules = data['staff'], data['rows'], data['cases'], data['meta'], data['rules']
+    if is_admin:
+        _rules_admin(db, rules, staff)
+        _team_sheet_import(db, cases, meta, staff, me)
+        merge_screen(db, me)
+    if not cases:
+        st.success('אין אי־שיוכים פתוחים בדוחות שנקלטו.')
+        return
+
+    my_employer_ids = {e['id'] for e in my_employers}
+    table = visible_cases(profile, cases, my_employer_ids)
+
+    # Opened from the weekly status (or a link): only the chosen cases, and only those this user may see.
+    preset = st.session_state.get('unmatched_preset')
+    if preset:
+        keys = set(preset.get('keys') or [])
+        allowed = [c for c in table if f'{c["employer_id"]}|{c["case_key"]}' in keys]
+        p1, p2 = st.columns([4, 1])
+        p1.info(f'מוצגים {len(allowed)} מקרים: {preset.get("label") or ""}')
+        if p2.button('הצגת כל המקרים', key='unmatched_preset_clear'):
+            st.session_state.pop('unmatched_preset', None)
+            st.rerun()
+        table = allowed
 
     # ---- filters ----
     st.markdown('#### סינון')
@@ -714,13 +778,13 @@ def unmatched_board(profile: dict, db, my_employers: list[dict]) -> None:
         people = ['הכל'] + sorted({c['owner_names'] for c in table})
         who = f1.selectbox('אחראית', people)
     else:
-        who = f1.radio('הצגה', ['המקרים שלי', 'כל המעסיקים שלי'], horizontal=True)
+        who = f1.radio('הצגה', ['המקרים שלי', 'כל המעסיקים שלי'], horizontal=True, index=1 if preset else 0)
     months = sorted({m for c in table for m in c['months']}, reverse=True)
     month = f2.selectbox('חודש משכורת', ['הכל'] + months, format_func=lambda m: m if m == 'הכל' else _month_label(m))
     kinds = sorted({c['error'] for c in table})
     kind = f3.selectbox('סוג שגיאה', ['הכל'] + kinds, format_func=lambda k: k if len(k) < 45 else k[:45] + '…')
     search = f4.text_input('חיפוש מעסיק / עובד / ת״ז').strip().casefold()
-    show_closed = st.checkbox('הצג גם מה שבוצע (ירוק)', value=False)
+    show_closed = st.checkbox('הצג גם מה שבוצע (ירוק)', value=bool(preset))
 
     view = []
     for c in table:

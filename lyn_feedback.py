@@ -34,17 +34,24 @@ def pages(q,order):
         if len(b)<500:return out
     raise RuntimeError('יותר מדי רשומות')
 def load(db,ids):
-    if not ids:return []
+    return load_history(db,ids)[0]
+def identity_of(r):
+    p=r['payload']
+    return (r['employer_id'],r['kind'],p.get('מספר מזהה תנועה') or digest([p.get(CASE),p.get(FILE),p.get(FUND),p.get('מספר מזהה עובד'),p.get('סוג הפרשה')]))
+def load_history(db,ids):
+    """Latest observation per stable source identity, plus every observation of it
+    in import order: identity -> [(batch date, row), ...]."""
+    if not ids:return [],{}
     batches=pages(db.table('lyn_feedback_batches').select('id,created_at').eq('complete',True),'id'); dates={b['id']:b['created_at'] for b in batches}; out=[]
     for i in range(0,len(ids),40):
         out+=pages(db.table('lyn_feedback_rows').select('*').in_('employer_id',ids[i:i+40]),'row_key')
     # latest observation per stable source identity; missing rows remain visible
-    latest={}
+    seen={}
     for r in out:
         if r['batch_id'] not in dates:continue
-        p=r['payload']; identity=(r['employer_id'],r['kind'],p.get('מספר מזהה תנועה') or digest([p.get(CASE),p.get(FILE),p.get(FUND),p.get('מספר מזהה עובד'),p.get('סוג הפרשה')]))
-        if identity not in latest or dates[r['batch_id']]>dates[latest[identity]['batch_id']]:latest[identity]=r
-    return list(latest.values())
+        seen.setdefault(identity_of(r),[]).append((dates[r['batch_id']],r))
+    for obs in seen.values():obs.sort(key=lambda x:x[0])
+    return [obs[-1][1] for obs in seen.values()],seen
 def issue(r):
     p=r['payload']
     if r['kind']=='movement':return p.get(STATUS)!='רשומה נקלטה'

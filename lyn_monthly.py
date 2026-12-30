@@ -27,26 +27,78 @@ def as_date(v):
 def as_text(v):
     return '' if pd.isna(v) else str(v)
 
-def monthly_page(profile,db,employers):
-    if profile.get('role') not in ('admin','referent') or not profile.get('active'): return
-    st.subheader('תפעול שוטף')
-    today=datetime.now(ZoneInfo('Asia/Jerusalem')).date()
-    default=date(today.year-1,12,1) if today.month==1 else date(today.year,today.month-1,1)
-    a,b=st.columns(2)
-    year=a.selectbox('שנת שכר',list(range(today.year-5,today.year+2)),index=default.year-(today.year-5))
-    month=b.selectbox('חודש שכר',list(range(1,13)),index=default.month-1)
-    period=date(year,month,1).isoformat(); ids=[e['id'] for e in employers if e.get('active',True)]
-    try:
-        details={r['employer_id']:r for r in fetch(db,'lyn_employer_details',ids)}
-        saved={r['employer_id']:r for r in fetch(db,'lyn_monthly_tracking',ids,period)}
-    except Exception as ex:
-        st.error('טעינת המעקב נכשלה.'); return
+def default_period(today=None):
+    """The salary month the team works on now: last month (reported this month)."""
+    today=today or datetime.now(ZoneInfo('Asia/Jerusalem')).date()
+    return date(today.year-1,12,1) if today.month==1 else date(today.year,today.month-1,1)
+
+def done(r,field,raw):
+    return bool(r.get(field)) or str(r.get(raw) or '').strip() in ('בוצע','דווח','שויך','שיוך מלא','כן')
+
+def is_exempt(r): return r.get('status')=='לא נדרש דיווח'
+
+def is_reported(r):
+    """Closed for the month: reported to the funds (or already past reporting)."""
+    return not is_exempt(r) and (done(r,'reported_on','reporting_status') or r.get('status') in ('ממתין להיזון','אי־שיוכים','שיוך מלא'))
+
+def period_data(db,employers,period):
+    """Active employers for the salary month (activity status 'פעיל'), their details and saved records."""
+    ids=[e['id'] for e in employers if e.get('active',True)]
+    details={r['employer_id']:r for r in fetch(db,'lyn_employer_details',ids)}
+    saved={r['employer_id']:r for r in fetch(db,'lyn_monthly_tracking',ids,period)}
+    warn=False
     try:
         from lyn_management import load_activity, activity_at
         events=load_activity(db,ids)
         ids=[k for k in ids if activity_at(events,k,period)=='פעיל']
     except Exception:
-        st.warning('סינון סטטוס פעילות אינו זמין עד התקנת עדכון מסד הנתונים.')
+        warn=True
+    return ids,details,saved,warn
+
+def monthly_stats(db,employers,period,default=None):
+    """Same numbers as the monthly screen with its default filters, for one salary month."""
+    default=default or default_period()
+    ids,details,saved,_=period_data(db,employers,period)
+    if period<default.isoformat(): ids=[k for k in ids if k in saved]
+    records={k:saved.get(k,{}) for k in ids}
+    exempt=[k for k,r in records.items() if is_exempt(r)]
+    reported=[k for k,r in records.items() if is_reported(r)]
+    open_ids=[k for k in ids if k not in exempt and k not in reported]
+    return {'period':period,'total':len(ids),'exempt':len(exempt),'eligible':len(ids)-len(exempt),
+            'reported':len(reported),'open':len(open_ids),'open_ids':open_ids}
+
+def monthly_page(profile,db,employers):
+    if profile.get('role') not in ('admin','referent') or not profile.get('active'): return
+    st.subheader('תפעול שוטף')
+    today=datetime.now(ZoneInfo('Asia/Jerusalem')).date()
+    default=default_period(today)
+    years=list(range(today.year-5,today.year+2))
+    preset=st.session_state.pop('monthly_preset',None)
+    if preset:
+        p=date.fromisoformat(preset['period'])
+        st.session_state['monthly_year']=p.year; st.session_state['monthly_month']=p.month
+        st.session_state['monthly_open_only']=True
+        st.session_state['monthly_scope']=preset.get('scope')
+    st.session_state.setdefault('monthly_year',default.year); st.session_state.setdefault('monthly_month',default.month)
+    if st.session_state['monthly_year'] not in years: st.session_state['monthly_year']=default.year
+    a,b=st.columns(2)
+    year=a.selectbox('שנת שכר',years,key='monthly_year')
+    month=b.selectbox('חודש שכר',list(range(1,13)),key='monthly_month')
+    period=date(year,month,1).isoformat()
+    try:
+        ids,details,saved,warn=period_data(db,employers,period)
+    except Exception as ex:
+        st.error('טעינת המעקב נכשלה.'); return
+    if warn: st.warning('סינון סטטוס פעילות אינו זמין עד התקנת עדכון מסד הנתונים.')
+    scope=st.session_state.get('monthly_scope')
+    if scope:
+        allowed={e['id'] for e in employers}
+        scope_ids=set(scope.get('ids') or [])&allowed
+        c1,c2=st.columns([4,1])
+        c1.info(f"מוצגים המעסיקים של {scope.get('label')} (מהסטטוס השבועי).")
+        if c2.button('הסרת הסינון',key='monthly_scope_clear'):
+            st.session_state.pop('monthly_scope',None); st.session_state['monthly_open_only']=False; st.rerun()
+        ids=[k for k in ids if k in scope_ids]
     rows=[]
     for e in employers:
         k=e['id']
@@ -55,7 +107,7 @@ def monthly_page(profile,db,employers):
         rows.append({'id':k,'שם מעסיק':e['name'],'מזהה מעסיק':d.get('employer_identifier') or e.get('employer_number') or '', **{label:as_date(s.get(field)) for label,(field,raw) in ACTIONS.items()}, 'מס׳ עובדים':s.get('employee_count'),'היזונים':s.get('feedback_status') or '', 'הערות':s.get('notes') or ''})
     if not rows: st.info('אין לקוחות'); return
     df=pd.DataFrame(rows).set_index('id')
-    if profile['role']=='admin':
+    if profile['role']=='admin' and not scope:
         owners={k:details.get(k,{}).get('lyn_owner_name') or 'לא הוגדר' for k in ids}
         rep=st.selectbox('רפרנטית',['הכל']+sorted(set(owners.values())))
         if rep!='הכל': df=df.loc[[k for k in df.index if owners[k]==rep]]
@@ -63,11 +115,9 @@ def monthly_page(profile,db,employers):
     if df.empty: st.info('אין רשומות מתאימות'); return
     total=len(df)
     records=[saved.get(k,{}) for k in df.index]
-    def done(r,field,raw):
-        return bool(r.get(field)) or str(r.get(raw) or '').strip() in ('בוצע','דווח','שויך','שיוך מלא','כן')
-    exempt=sum(r.get('status')=='לא נדרש דיווח' for r in records)
+    exempt=sum(is_exempt(r) for r in records)
     eligible=total-exempt
-    reported=sum(r.get('status')!='לא נדרש דיווח' and (done(r,'reported_on','reporting_status') or r.get('status') in ('ממתין להיזון','אי־שיוכים','שיוך מלא')) for r in records)
+    reported=sum(is_reported(r) for r in records)
     linked=sum(r.get('status')=='שיוך מלא' for r in records)
     def pct(n,d): return f'{100*n/d:.1f}%' if d else '—'
     st.markdown('#### תמונת מצב חודשית')
@@ -81,6 +131,10 @@ def monthly_page(profile,db,employers):
         d=eligible if field=='reported_on' else total
         st.progress(n/d if d else 0,text=f'{label}: {n}/{d} ({pct(n,d)})')
     st.caption(f'לא נדרש דיווח: {exempt}. אחוזי דיווח ושיוך מחושבים מתוך המעסיקים הנדרשים לדיווח. נתון חסר אינו הוכחה שלא דווח.')
+    st.session_state.setdefault('monthly_open_only',False)
+    if st.checkbox('רק מעסיקים שהדיווח שלהם עדיין פתוח',key='monthly_open_only'):
+        df=df.loc[[k for k in df.index if not is_exempt(saved.get(k,{})) and not is_reported(saved.get(k,{}))]]
+        if df.empty: st.success('כל המעסיקים בסינון הזה דווחו.'); return
     search=st.text_input('חיפוש לפי שם או מזהה מעסיק')
     if search: df=df[df['שם מעסיק'].str.contains(search,regex=False,case=False)|df['מזהה מעסיק'].astype(str).str.contains(search,regex=False)]
     if df.empty: st.info('אין רשומות מתאימות'); return
