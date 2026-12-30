@@ -591,7 +591,7 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
                         if sr['notes'] and sr['notes'] not in u['notes']:
                             u['notes'].append(sr['notes'])
                         u['owner'] = u['owner'] or sr['owner']
-                        u['email'] = u['email'] or _sheet_text(sr['raw'].get('דוא״ל חברה מנהלת'))
+                        # The sheet's institution e-mail is not kept: the address comes from the LYN guide.
             payload = []
             for (eid, key), u in updates.items():
                 old = meta.get((eid, key), {})
@@ -599,7 +599,7 @@ def _team_sheet_import(db, cases: list[dict], meta: dict, staff: dict[str, str],
                     'employer_id': eid, 'case_key': key, 'status': u['status'],
                     'notes': '\n'.join(u['notes']) or old.get('notes') or '',
                     'assignee_id': id_by_name.get(u['owner']) or old.get('assignee_id'),
-                    'contact_email': u['email'] or old.get('contact_email'),
+                    'contact_email': old.get('contact_email'),
                     'updated_by': me, 'updated_at': _now(),
                 })
             for i in range(0, len(payload), 200):
