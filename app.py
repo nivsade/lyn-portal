@@ -22,6 +22,7 @@ from lyn_unmatched import unmatched_page, ai_knowledge_context
 from lyn_knowledge import knowledge_page, faq_context
 from lyn_unmatched_board import unmatched_board
 from lyn_names import display_name
+from lyn_weekly import weekly_page
 
 st.set_page_config(page_title="פורטל לין", page_icon="logo.png" if Path("logo.png").exists() else "📁", layout="wide")
 
@@ -1031,11 +1032,15 @@ def main() -> None:
         st.write(display_name(profile.get("full_name"), profile.get("email")))
         st.caption(f"{ROLES_HE[profile['role']]} · {profile.get('office_name') or ''}")
         if profile["role"] in {"admin", "referent"}:
-            pages = ["לקוחות", "תיקון קבצים", "אי־שיוכים", "עוזר AI", "קבצים חשובים", "העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
+            pages = ["לקוחות", "סטטוס שבועי", "תיקון קבצים", "אי־שיוכים", "עוזר AI", "קבצים חשובים", "העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
         else:
             pages = ["העלאת קובץ", "היסטוריית קבצים", "סטטוס חודשי"]
         if profile["role"] == "admin":
             pages.extend(["בקרה ניהולית", "ניהול מערכת"])
+        # A shared link to a weekly status (?page=weekly&rep=...&week=...) opens that screen once.
+        if st.query_params.get("page") == "weekly" and not st.session_state.get("qp_nav_done"):
+            st.session_state["qp_nav_done"] = True
+            st.session_state["nav_target"] = "סטטוס שבועי"
         if st.session_state.get("nav_target") in pages:
             st.session_state["main_nav"]=st.session_state.pop("nav_target")
         page = st.radio("תפריט", pages, key="main_nav")
@@ -1045,6 +1050,8 @@ def main() -> None:
 
     if page == "לקוחות" and profile["role"] in {"admin", "referent"}:
         operations_page(profile, admin_client(), assigned_employers(profile))
+    elif page == "סטטוס שבועי" and profile["role"] in {"admin", "referent"}:
+        weekly_page(profile, admin_client(), assigned_employers(profile))
     elif page == "אי־שיוכים" and profile["role"] in {"admin", "referent"}:
         unmatched_board(profile, admin_client(), assigned_employers(profile))
     elif page == "בקרה ניהולית" and profile["role"] == "admin": management_page(profile, admin_client(), assigned_employers(profile))
