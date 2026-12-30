@@ -118,7 +118,9 @@ def _save_receipts(db, profile: dict, employer: dict, receipts: list) -> int:
     for r in receipts or []:
         content = _as_bytes(r['bytes'])
         months = sorted(r.get('months') or [])
-        if not months or not content.startswith(b'%PDF-'):
+        kinds = {b'%PDF-': ('pdf', 'application/pdf'), b'\x89PNG': ('png', 'image/png'), b'\xff\xd8\xff': ('jpg', 'image/jpeg')}
+        ext, mime = next((v for k, v in kinds.items() if content.startswith(k)), (None, None))
+        if not months or not ext:
             continue
         month = months[-1]
         name = Path(r['name']).name
@@ -127,8 +129,8 @@ def _save_receipts(db, profile: dict, employer: dict, receipts: list) -> int:
                    .eq('salary_month', month).eq('file_name', name).eq('file_size', len(content)).limit(1).execute().data)
             if dup:
                 continue
-            path = f'{employer["id"]}/{month[:4]}/{month[5:7]}/{uuid.uuid4()}.pdf'
-            db.storage.from_(RECEIPTS_BUCKET).upload(path, content, {'content-type': 'application/pdf', 'upsert': 'false'})
+            path = f'{employer["id"]}/{month[:4]}/{month[5:7]}/{uuid.uuid4()}.{ext}'
+            db.storage.from_(RECEIPTS_BUCKET).upload(path, content, {'content-type': mime, 'upsert': 'false'})
             label = ', '.join(m[5:7] + '/' + m[:4] for m in months)
             notes = f'נשמר מתיקון קבצים · אסמכתא {r.get("reference") or "?"} · {r.get("amount") or "?"} ₪ · חודשים {label}'
             try:
