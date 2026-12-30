@@ -3,15 +3,76 @@ import re
 from urllib.parse import quote
 import streamlit as st
 
+# Collection addresses per institution and product, from the LYN guide (מיילים_גבייה.xlsx).
+# 'כללי' is the institution's general operator address, used when no product address is listed.
+# 'סיום העסקה' is used when the error is about unpaid leave / end of employment.
+GUIDE = 'לפי מדריך LYN'
+GENERAL = 'כתובת כללית של הגוף – אין במדריך כתובת גבייה ייעודית למוצר'
+PRODUCTS = ['פנסיה', 'ביטוח מנהלים', 'גמל', 'השתלמות']
 ROUTES = {
-    'הראל': {'פנסיה': ('memshakpens@harel-ins.co.il', 'אומת בהתכתבויות'), 'גמל והשתלמות': ('memshakpens@harel-ins.co.il', 'אומת בהתכתבויות'), 'ביטוח מנהלים': ('gviahaim@harel-ins.co.il', 'דורש אימות לפי מקרה')},
-    'מגדל': {'ביטוח מנהלים': ('tifulgviabituachmetafel@migdal.co.il', 'אומת בהפניה מגורם מתפעל'), 'פנסיה': ('', 'דרוש אימות'), 'גמל והשתלמות': ('', 'דרוש אימות')},
-    'כלל': {'פנסיה': ('takanotpensia@clal-ins.co.il', 'ממשקים בלבד; לבירורי שירות sherutmetafel@clal-ins.co.il'), 'גמל והשתלמות': ('sherutmetafel@clal-ins.co.il', 'שירות מתפעלים; יש לאמת ניתוב לפי פנייה'), 'ביטוח מנהלים': ('', 'דרוש אימות')},
-    'הפניקס': {'פנסיה': ('mtf@fnx.co.il', 'אומת בהתכתבויות'), 'ביטוח מנהלים': ('mtf@fnx.co.il', 'אומת בהתכתבויות'), 'גמל והשתלמות': ('gemel-mtf@fnx.co.il', 'אומת בהתכתבויות')},
-    'אלטשולר שחם': {'פנסיה': ('maasikim@altshul.co.il', 'אומת בהתכתבויות'), 'גמל והשתלמות': ('maasikim@altshul.co.il', 'אומת בהתכתבויות')},
-    'מיטב': {'פנסיה': ('', 'דרוש אימות'), 'גמל והשתלמות': ('hafkadot.pensia@mtds.co.il', 'נצפה שימוש אך התאמה למוצר אינה מאומתת')},
-    'מנורה': {},
+    'כלל': {'פנסיה': 'takanotpensia@clal-ins.co.il', 'ביטוח מנהלים': 'takanotha@clal-ins.co.il',
+            'גמל': 'takanotgemel@clal-ins.co.il', 'השתלמות': 'takanotgemel@clal-ins.co.il',
+            'כללי': 'sherutmetafel@clal-ins.co.il'},
+    'מגדל': {'פנסיה': 'maslekashirut@migdal.co.il', 'ביטוח מנהלים': 'mislaka@migdal.co.il, sherutmasleka@migdal.co.il',
+             'גמל': 'metafelgemel3@migdal.co.il', 'השתלמות': 'metafelgemel3@migdal.co.il',
+             'כללי': 'metafel@migdal.co.il'},
+    'הראל': {'פנסיה': 'memshakpens@harel-ins.co.il', 'גמל': 'memshakpens@harel-ins.co.il',
+             'השתלמות': 'memshakpens@harel-ins.co.il', 'ביטוח מנהלים': 'vikin@harel-ins.co.il, gviahaim@harel-ins.co.il',
+             'סיום העסקה': 'syum-haasaka@harel-ins.co.il'},
+    'הפניקס': {'פנסיה': 'Gmerkazi@fnx.co.il', 'השתלמות': 'AmitL3@fnx.co.il', 'גמל': 'gemel-mtf@fnx.co.il',
+               'ביטוח מנהלים': 'mtf@fnx.co.il'},
+    'מנורה': {'פנסיה': 'gmetafel@menoramivt.co.il'},
+    'מור': {'פנסיה': 'Gemel.Gvia@more.co.il', 'גמל': 'Gemel.Gvia@more.co.il', 'השתלמות': 'Gemel.Gvia@more.co.il',
+            'כללי': 'masikim@more.co.il'},
+    'אלטשולר שחם': {'כללי': 'maasikim@altshul.co.il'},
+    'ילין לפידות': {'כללי': 'maasikxml@yl-invest.co.il'},
+    'אינפיניטי': {'פנסיה': 'pensya@infinity.co.il', 'כללי': 'infinity@infinity.co.il'},
+    'אנליסט': {'גמל': 'mgemel@analyst.co.il', 'השתלמות': 'mgemel@analyst.co.il', 'כללי': 'likuimmaasikim@analyst.co.il'},
+    'מיטב': {'גמל': 'gemel@meitav.co.il', 'השתלמות': 'gemel@meitav.co.il', 'כללי': 'metafelim@meitav.co.il',
+             'סיום העסקה': 'Siyomavoda@Meitav.co.il'},
 }
+# How the institution may be written in reports (checked in this order).
+INSURER_NAMES = [('הראל', 'הראל'), ('מגדל', 'מגדל'), ('מקפת', 'מגדל'), ('כלל', 'כלל'), ('פניקס', 'הפניקס'),
+                 ('מנורה', 'מנורה'), ('מבטחים', 'מנורה'), ('אלטשולר', 'אלטשולר שחם'), ('ילין', 'ילין לפידות'),
+                 ('אינפיניטי', 'אינפיניטי'), ('אנליסט', 'אנליסט'), ('מיטב', 'מיטב'), ('מור', 'מור')]
+END_OF_WORK = ('סיום העסקה', 'סיום עבודה', 'חל"ת', 'חל״ת', 'היעדר שכר', '161')
+
+
+def insurer_of(text: str) -> str | None:
+    """Institution named in the text. Short names must be whole words ("מסלול כללי" is not כלל)."""
+    words = set(re.findall(r'[\w"״׳\']+', text or ''))
+    for word, insurer in INSURER_NAMES:
+        if word in ('כלל', 'מור'):
+            if word in words:
+                return insurer
+        elif word in (text or ''):
+            return insurer
+    return None
+
+
+def product_of(fund_name: str) -> str:
+    if 'פנסי' in fund_name or 'מקפת' in fund_name:
+        return 'פנסיה'
+    if 'השתלמות' in fund_name:
+        return 'השתלמות'
+    if any(w in fund_name for w in ('גמל', 'תגמולים', 'פיצויים')):
+        return 'גמל'
+    return 'ביטוח מנהלים'
+
+
+def route(insurer: str | None, product: str, error: str = '') -> tuple[str, str]:
+    """(addresses, why). Addresses may be several, comma separated."""
+    routes = ROUTES.get(insurer or '', {})
+    if not routes:
+        return '', 'הגוף לא נמצא במדריך'
+    if any(w in (error or '') for w in END_OF_WORK) and routes.get('סיום העסקה'):
+        return routes['סיום העסקה'], f'{insurer} · סיום העסקה / חל״ת · {GUIDE}'
+    if routes.get(product):
+        return routes[product], f'{insurer} · גבייה {product} · {GUIDE}'
+    if routes.get('כללי'):
+        return routes['כללי'], f'{insurer} · {GENERAL}'
+    return '', f'{insurer} · אין במדריך כתובת ל{product}'
+
 
 ISSUES = {
     'שגיאה 43 – קליטת הפקדה': {
@@ -66,7 +127,7 @@ def unmatched_page(profile):
     c1, c2 = st.columns(2)
     with c1:
         insurer = st.selectbox('חברה מוסדית', list(ROUTES))
-        product = st.selectbox('סוג מוצר', ['פנסיה', 'ביטוח מנהלים', 'גמל והשתלמות'])
+        product = st.selectbox('סוג מוצר', PRODUCTS)
         issue = st.selectbox('סוג שגיאה', list(ISSUES))
     with c2:
         employer = st.text_input('שם המעסיק *')
@@ -83,9 +144,9 @@ def unmatched_page(profile):
     with st.expander('מה עושים במקרה הזה?', expanded=True):
         for i, step in enumerate(ISSUES[issue]['steps'], 1):
             st.write(f'{i}. {step}')
-    address, status = ROUTES[insurer].get(product, ('', 'דרוש אימות'))
-    st.write('**כתובת לפנייה:**', address or 'לא אומתה כתובת למוצר זה')
-    st.caption(f'סטטוס ניתוב: {status}. יש לאמת כתובת ונמען לפני שליחה.')
+    address, status = route(insurer, product, issue)
+    st.write('**כתובת לפנייה:**', address or 'אין במדריך כתובת למוצר זה')
+    st.caption(f'ניתוב: {status}.')
     if not employer.strip() or not hp.strip():
         st.info('יש למלא שם מעסיק ומספר ח.פ./מזהה כדי ליצור טיוטה.')
         return
@@ -133,8 +194,8 @@ def ai_knowledge_context() -> str:
         lines.append(f"סוג: {issue}. שלבים: " + " ".join(info["steps"]))
     lines.append("ניתוב כתובות לפי גוף ומוצר; דרוש אימות פירושו שאין להמליץ על כתובת כמאומתת:")
     for insurer, products in ROUTES.items():
-        for product, (address, status) in products.items():
-            lines.append(f"{insurer} / {product}: {address or 'כתובת לא מאומתת'}; {status}")
+        for product, address in products.items():
+            lines.append(f"{insurer} / {product}: {address}")
     lines.append('בשגיאה 43 יש לנסח מייל קצר בדיוק במבנה: היי, / מדוע לא שויך? / חודש MMYYYY שם עובד ת.ז. / שם קובץ. ללא פירוט מיותר בגוף המייל. שם המעסיק והח.פ. חובה בכותרת.')
     lines.append('בשגיאת חוקת הפיצול: להעלות מחדש קובץ XML, להשאיר רק את הקופה הנוכחית, לבדוק שיעורים 6–7, 6.5–7.5, 6–8.33 ולשמור סך הפקדה זהה; לבצע רק תיקון שתואם חבות אמיתית. אין לבלבל עם שגיאת תקרת הפקדה 19.')
     lines.append("בכל טיוטת פנייה נושא המייל חייב לכלול שם מעסיק וח.פ.; אם חסרים יש לבקש אותם בלשונית הטיפול. אין לשדר דיווח כפול או לשנות רכיבי הפרשה ללא אימות.")
