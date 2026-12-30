@@ -21,7 +21,7 @@ ROUTES = {
              'סיום העסקה': 'syum-haasaka@harel-ins.co.il'},
     'הפניקס': {'פנסיה': 'Gmerkazi@fnx.co.il', 'השתלמות': 'AmitL3@fnx.co.il', 'גמל': 'gemel-mtf@fnx.co.il',
                'ביטוח מנהלים': 'mtf@fnx.co.il'},
-    'מנורה': {'פנסיה': 'gmetafel@menoramivt.co.il'},
+    'מנורה': {'פנסיה': 'gmetafel@menoramivt.co.il', 'ביטוח מנהלים': 'moked-maasik@menora.co.il'},
     'מור': {'פנסיה': 'Gemel.Gvia@more.co.il', 'גמל': 'Gemel.Gvia@more.co.il', 'השתלמות': 'Gemel.Gvia@more.co.il',
             'כללי': 'masikim@more.co.il'},
     'אלטשולר שחם': {'כללי': 'maasikim@altshul.co.il'},
