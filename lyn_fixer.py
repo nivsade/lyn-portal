@@ -20,10 +20,11 @@ from pathlib import Path
 
 import streamlit as st
 
+from lyn_aka import aka_rates_for, save_aka_alerts
 from lyn_feedback import norm, pages
 
 VALIDATOR_ZIP = 'https://codeload.github.com/nivsade/lyn-xml-validator/zip/refs/heads/main'
-VALIDATOR_MODULES = ('account_lookup', 'excel_service', 'merge_service', 'negative_service', 'xml_service', 'portal_hook')
+VALIDATOR_MODULES = ('account_lookup', 'aka_service', 'excel_service', 'merge_service', 'negative_service', 'receipt_service', 'xml_service', 'portal_hook')
 BUCKET = 'xml-files'
 KIND_ORIGINAL, KIND_FIXED = 'מקורי', 'מתוקן'
 SAVED_KEY = '_lyn_fixer_saved'
@@ -166,7 +167,8 @@ def save_fixed_files(db, profile: dict, info: dict) -> dict:
     receipts = info.get('receipts') or []
     if existing:
         result['receipts'] = _save_receipts(db, profile, employer, receipts)
-        result['message'] = f'הקובץ המתוקן כבר שמור בפורטל עבור {employer["name"]}.' + _receipts_note(result['receipts'], receipts)
+        result['message'] = (f'הקובץ המתוקן כבר שמור בפורטל עבור {employer["name"]}.' + _receipts_note(result['receipts'], receipts)
+                             + _aka_note(db, profile, employer, info))
         return result
     batch = uuid.uuid4().hex[:8]
     # Only the fixed file is kept; the original is not saved.
@@ -205,8 +207,28 @@ def save_fixed_files(db, profile: dict, info: dict) -> dict:
         result['tracking'] = False
     result['receipts'] = _save_receipts(db, profile, employer, receipts)
     result['message'] = (f'נשמר בפורטל: {employer["name"]}, חודש שכר {month[5:7]}/{month[:4]} (הקובץ המתוקן).'
-                         + _receipts_note(result['receipts'], receipts))
+                         + _receipts_note(result['receipts'], receipts) + _aka_note(db, profile, employer, info))
     return result
+
+
+def _aka_note(db, profile: dict, employer: dict, info: dict) -> str:
+    """Loss of work capacity corrections in the file become alerts for the employer's referents."""
+    corrections = info.get('aka_corrections') or []
+    if not corrections:
+        return ''
+    try:
+        saved = save_aka_alerts(db, profile, employer, corrections, info.get('fixed_name') or '')
+        return f' נשלחה התראה לרפרנטית על {saved} תיקוני אובדן כושר עבודה.'
+    except Exception:
+        return ' ההתראה על תיקון אובדן הכושר לא נשמרה: יש להריץ את migrations/2026-12-aka-alerts.sql ב-Supabase.'
+
+
+def _aka_rates_provider(db):
+    """Rates for the employer of the file being fixed (by the employer numbers in it)."""
+    def provider(numbers: list[str]) -> list[dict]:
+        employer, _ = _find_employer(db, numbers)
+        return aka_rates_for(db, employer['id']) if employer else []
+    return provider
 
 
 def _receipts_note(saved: int, receipts: list) -> str:
@@ -250,6 +272,7 @@ def fixer_page(profile: dict, db, months_he: dict) -> None:
         st.session_state[SAVED_KEY] = save_fixed_files(db, profile, info)
 
     st.session_state['_lyn_portal_save'] = save
+    st.session_state['_lyn_portal_aka_rates'] = _aka_rates_provider(db)
     _activate(path)
     try:
         runpy.run_path(str(Path(path) / 'app.py'), run_name='lyn_validator_app')

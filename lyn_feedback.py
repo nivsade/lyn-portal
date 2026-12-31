@@ -5,7 +5,9 @@ import pandas as pd
 import streamlit as st
 from openpyxl import load_workbook
 ID='מספר מזהה מעסיק'; FILE='שם הקובץ שהועבר מהמסלקה לחברה המנהלת'; SOURCE='שם קובץ הדיווח שהועבר מהמעסיק למסלקה'; STATUS='סטטוס תנועה נוכחי'; ERROR='סוג שגיאה'; PAY='סטטוס טיפול בכספים'; ALLOC='סכום ההקצאה לקופה'; ASSIGNED='סכום ששויך לחשבונות העובדים'; FUND='מספר קידוד אחיד קופה'; CASE='מס\' תיק מסלקה'
-FIELDS=[ID,'שם מעסיק','שם חברה מנהלת','שם קופה',FUND,'מספר מזהה עובד','שם פרטי','שם משפחה','חודש משכורת','סוג פעולה','סוג הפרשה',STATUS,ERROR,PAY,ALLOC,ASSIGNED,FILE,SOURCE,CASE,'מספר מזהה תנועה','תאריך הפצת הקובץ לחברה המנהלת','תאריך הפצה לחברה המנהלת','תאריך נכונות מידע','סוג קופה','חודש דיווח','פירוט שגיאה']
+AKA_CURRENT='שיעור הפרשה נוכחי לא.כ.ע'; AKA_FUTURE='שיעור הפרשה עתידי לא.כ.ע'; AKA_DATE='תאריך עדכון צפוי של תעריף א.כ.ע'; AKA_REASON='סיבת עדכון תעריף א.כ.ע'; POLICY='מספר פוליסה/חשבון'
+AKA_FIELDS=['שיעור כיסוי א.כ.ע נוכחי',AKA_CURRENT,AKA_FUTURE,AKA_DATE,AKA_REASON,POLICY,'שיעור הפרשה','שכר מחושב']
+FIELDS=[ID,'שם מעסיק','שם חברה מנהלת','שם קופה',FUND,'מספר מזהה עובד','שם פרטי','שם משפחה','חודש משכורת','סוג פעולה','סוג הפרשה',STATUS,ERROR,PAY,ALLOC,ASSIGNED,FILE,SOURCE,CASE,'מספר מזהה תנועה','תאריך הפצת הקובץ לחברה המנהלת','תאריך הפצה לחברה המנהלת','תאריך נכונות מידע','סוג קופה','חודש דיווח','פירוט שגיאה',*AKA_FIELDS]
 def norm(v):
     s=str(v or '').strip().removesuffix('.0'); return s.zfill(9) if s.isdigit() and len(s)<=9 else s
 
@@ -92,7 +94,9 @@ def import_page(profile,db,employers):
             st.dataframe([{'מזהה':k,'מעסיק':names[k],'שורות':v} for k,v in ambiguous.items()],hide_index=True)
         if st.button('אישור קליטת הדוח',type='primary'):
             bid=hashlib.sha256(raw).hexdigest(); existing=db.table('lyn_feedback_batches').select('complete').eq('id',bid).execute().data
-            if existing and existing[0]['complete']:st.info('הדוח כבר נקלט');return
+            # A report imported before is imported again with the same row keys, so its rows are refreshed
+            # (this adds fields added later, such as the loss of work capacity rates).
+            if existing and existing[0]['complete']:st.info('הדוח כבר נקלט בעבר – הנתונים שלו מתעדכנים.')
             if create and missing:
                 new=[dict(name=names[k] or k,employer_number=k,active=True) for k in missing]
                 for i in range(0,len(new),200):db.table('employers').insert(new[i:i+200]).execute()

@@ -1048,6 +1048,11 @@ def main() -> None:
             st.session_state.clear()
             st.rerun()
 
+    if profile["role"] in {"admin", "referent"}:
+        # תיקוני אובדן כושר עבודה שנעשו בתיקון קבצים – התראה לרפרנטית של המעסיק
+        from lyn_aka import aka_alerts_banner
+        aka_alerts_banner(profile, admin_client(), assigned_employers(profile))
+
     if page == "לקוחות" and profile["role"] in {"admin", "referent"}:
         operations_page(profile, admin_client(), assigned_employers(profile))
     elif page == "סטטוס שבועי" and profile["role"] in {"admin", "referent"}:
