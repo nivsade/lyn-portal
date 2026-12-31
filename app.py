@@ -135,15 +135,37 @@ def get_profile(user_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def all_rows(make_query, *order: str) -> list[dict]:
+    """Every row of a query. Supabase returns at most 1000 rows per request, so read in pages."""
+    out: list[dict] = []
+    step = 500
+    for start in range(0, 500_000, step):
+        query = make_query()
+        for column in order or ("id",):
+            query = query.order(column)
+        batch = query.range(start, start + step - 1).execute().data or []
+        out += batch
+        if len(batch) < step:
+            break
+    return out
+
+
+def employers_by_ids(db, ids: list[str]) -> list[dict]:
+    rows: list[dict] = []
+    for i in range(0, len(ids), 150):  # keep the request URL short
+        rows += db.table("employers").select("*").in_("id", ids[i:i + 150]).eq("active", True).execute().data or []
+    return sorted(rows, key=lambda e: (e.get("name") or ""))
+
+
 def assigned_employers(profile: dict) -> list[dict]:
     db = admin_client()
     if profile["role"] == "admin":
-        return db.table("employers").select("*").eq("active", True).order("name").execute().data
-    links = db.table("user_employers").select("employer_id").eq("user_id", profile["id"]).execute().data
-    ids = [x["employer_id"] for x in links]
+        return all_rows(lambda: db.table("employers").select("*").eq("active", True), "name", "id")
+    links = all_rows(lambda: db.table("user_employers").select("employer_id").eq("user_id", profile["id"]), "employer_id")
+    ids = list(dict.fromkeys(x["employer_id"] for x in links))
     if not ids:
         return []
-    return db.table("employers").select("*").in_("id", ids).eq("active", True).order("name").execute().data
+    return employers_by_ids(db, ids)
 
 
 def month_start(year: int, month: int) -> str:
@@ -425,7 +447,7 @@ def import_excel_data(uploaded_file, create_users: bool) -> dict:
 
     # ---------- Employers ----------
     existing_employers = (
-        db.table("employers").select("*").execute().data or []
+        all_rows(lambda: db.table("employers").select("*"), "id")
     )
 
     by_number = {
@@ -486,7 +508,7 @@ def import_excel_data(uploaded_file, create_users: bool) -> dict:
         inserted_count += len(response.data or [])
 
     # Reload from Supabase, so every employer now has a real UUID.
-    all_employers = db.table("employers").select("*").execute().data or []
+    all_employers = all_rows(lambda: db.table("employers").select("*"), "id")
 
     by_number = {
         str(item["employer_number"]): item
@@ -500,7 +522,7 @@ def import_excel_data(uploaded_file, create_users: bool) -> dict:
     }
 
     # ---------- Payroll users ----------
-    profiles = db.table("profiles").select("*").execute().data or []
+    profiles = all_rows(lambda: db.table("profiles").select("*"), "id")
     profile_by_email = {
         normalize_email(item.get("email", "")): item
         for item in profiles
@@ -678,12 +700,8 @@ def import_excel_data(uploaded_file, create_users: bool) -> dict:
             else:
                 unmatched_referents.add(referent_name)
 
-    existing_links = (
-        db.table("user_employers")
-        .select("user_id,employer_id")
-        .execute()
-        .data
-        or []
+    existing_links = all_rows(
+        lambda: db.table("user_employers").select("user_id,employer_id"), "user_id", "employer_id"
     )
 
     existing_link_set = {
@@ -812,12 +830,14 @@ def admin_page(profile: dict) -> None:
             number = st.text_input("ח.פ./מספר מעסיק")
             if st.form_submit_button("הוספת מעסיק"):
                 try:
+                    if not name.strip():
+                        raise ValueError("חסר שם מעסיק")
                     db.table("employers").insert({"name": name.strip(), "employer_number": number.strip() or None}).execute()
-                    st.success("המעסיק נוסף.")
-                    st.rerun()
+                    st.success(f"המעסיק {name.strip()} נוסף.")
                 except Exception as exc:
                     st.error(f"לא ניתן להוסיף: {exc}")
-        employers = db.table("employers").select("*").order("name").execute().data
+        employers = all_rows(lambda: db.table("employers").select("*"), "name", "id")
+        st.caption(f"{len(employers)} מעסיקים")
         st.dataframe(pd.DataFrame(employers), use_container_width=True, hide_index=True)
 
     with tab2:
@@ -839,21 +859,44 @@ def admin_page(profile: dict) -> None:
 
     with tab3:
         profiles = db.table("profiles").select("*").eq("active", True).order("full_name").execute().data
-        employers = db.table("employers").select("*").eq("active", True).order("name").execute().data
+        employers = all_rows(lambda: db.table("employers").select("*").eq("active", True), "name", "id")
         if profiles and employers:
             p_labels = {f"{p['full_name']} ({ROLES_HE[p['role']]})": p for p in profiles}
             selected_p_label = st.selectbox("משתמש", list(p_labels), key="assign_user")
             selected_p = p_labels[selected_p_label]
-            current_links = db.table("user_employers").select("employer_id").eq("user_id", selected_p["id"]).execute().data
+            current_links = all_rows(
+                lambda: db.table("user_employers").select("employer_id").eq("user_id", selected_p["id"]), "employer_id"
+            )
             current_ids = {x["employer_id"] for x in current_links}
-            e_labels = {e["name"]: e for e in employers}
-            chosen = st.multiselect("מעסיקים שיופיעו למשתמש", list(e_labels), default=[n for n, e in e_labels.items() if e["id"] in current_ids])
+            # Two employers can share a name: show the number so both can be chosen.
+            e_labels: dict[str, dict] = {}
+            for e in employers:
+                label = e["name"]
+                if label in e_labels or any(o["name"] == label for o in employers if o["id"] != e["id"]):
+                    label = f"{e['name']} ({e.get('employer_number') or e['id'][:8]})"
+                e_labels[label] = e
+            chosen = st.multiselect(
+                "מעסיקים שיופיעו למשתמש", list(e_labels),
+                default=[n for n, e in e_labels.items() if e["id"] in current_ids],
+                key=f"assign_employers_{selected_p['id']}",
+            )
+            st.caption(f"{len(chosen)} מעסיקים משויכים")
             if st.button("שמירת שיוכים", type="primary"):
-                db.table("user_employers").delete().eq("user_id", selected_p["id"]).execute()
-                payload = [{"user_id": selected_p["id"], "employer_id": e_labels[n]["id"]} for n in chosen]
-                if payload:
-                    db.table("user_employers").insert(payload).execute()
-                st.success("השיוכים נשמרו.")
+                chosen_ids = {e_labels[n]["id"] for n in chosen}
+                # Only links to employers shown here may be removed (inactive ones stay).
+                shown_ids = {e["id"] for e in employers}
+                removed = [i for i in current_ids if i in shown_ids and i not in chosen_ids]
+                added = [i for i in chosen_ids if i not in current_ids]
+                try:
+                    for i in range(0, len(removed), 150):
+                        db.table("user_employers").delete().eq("user_id", selected_p["id"]).in_("employer_id", removed[i:i + 150]).execute()
+                    for i in range(0, len(added), 500):
+                        db.table("user_employers").insert(
+                            [{"user_id": selected_p["id"], "employer_id": e} for e in added[i:i + 500]]
+                        ).execute()
+                    st.success(f"השיוכים נשמרו: נוספו {len(added)}, הוסרו {len(removed)}.")
+                except Exception as exc:
+                    st.error(f"השמירה נכשלה: {exc}")
 
     with tab4:
         excel_import_tab()
